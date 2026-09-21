@@ -484,6 +484,33 @@ impl Input {
 
         // Handle the slash command action based on its kind
         match command.kind {
+            SlashCommandKind::AcpAgent => {
+                let Some(agent_command) = argument.map(String::as_str).filter(|a| !a.is_empty())
+                else {
+                    show_error_toast(
+                        format!("{} needs the command that starts the agent", command.name),
+                        ctx,
+                    );
+                    return true;
+                };
+
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+                match crate::ai::acp_session::AcpSessionModel::spawn_agent(agent_command, cwd) {
+                    Ok(pending) => {
+                        let terminal_surface_id = self.terminal_view_id;
+                        self.acp_session = Some(ctx.add_model(|ctx| {
+                            crate::ai::acp_session::AcpSessionModel::new(
+                                pending,
+                                terminal_surface_id,
+                                ctx,
+                            )
+                        }));
+                    }
+                    Err(error) => {
+                        show_error_toast(format!("Could not start {agent_command}: {error}"), ctx)
+                    }
+                }
+            }
             SlashCommandKind::AddMcp => {
                 ctx.dispatch_typed_action(&TerminalAction::OpenAddMCPPane);
             }

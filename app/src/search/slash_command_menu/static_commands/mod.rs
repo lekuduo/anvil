@@ -53,6 +53,9 @@ bitflags! {
 pub enum SlashCommandKind {
     Agent,
     CloudAgent,
+    /// Starts a conversation driven by a local agent speaking the Agent Client
+    /// Protocol, rather than by Warp's own server-side agent.
+    AcpAgent,
     AddMcp,
     ApiKeys,
     ConnectGrok,

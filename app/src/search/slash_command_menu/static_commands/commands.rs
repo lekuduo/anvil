@@ -34,6 +34,24 @@ pub static CLOUD_AGENT: LazyLock<StaticCommand> = LazyLock::new(|| StaticCommand
     argument: Some(Argument::optional().with_execute_on_selection()),
 });
 
+pub static ACP_AGENT: LazyLock<StaticCommand> = LazyLock::new(|| StaticCommand {
+    name: "/acp",
+    description: "Start a conversation with a local agent over the Agent Client Protocol",
+    kind: SlashCommandKind::AcpAgent,
+    supported_surfaces: SlashCommandSurfaces::GuiAndTui {
+        icon_path: "bundled/svg/warp-3.svg",
+    },
+    // The agent runs locally, so this needs neither Warp's AI service nor a
+    // signed-in account. It is unavailable inside a cloud agent for the same
+    // reason a local conversation is: there is no local process to talk to.
+    availability: Availability::NOT_CLOUD_AGENT,
+    auto_enter_ai_mode: false,
+    // The argument names the agent to start, so selecting the command inserts
+    // it into the input rather than running it — there is no agent to talk to
+    // without one.
+    argument: Some(Argument::required().with_hint_text("agent command")),
+});
+
 pub const ADD_MCP: StaticCommand = StaticCommand {
     name: "/add-mcp",
     description: "Add a new MCP server via the MCP settings page",
@@ -972,6 +990,7 @@ fn all_commands(settings_mode: settings::SettingsMode) -> Vec<StaticCommand> {
 
 fn all_commands_for_all_surfaces() -> Vec<StaticCommand> {
     let mut commands = vec![
+        ACP_AGENT.clone(),
         ADD_MCP,
         ADD_PROMPT.clone(),
         ADD_RULE,

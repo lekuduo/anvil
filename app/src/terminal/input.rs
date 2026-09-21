@@ -1714,6 +1714,11 @@ pub struct Input {
     active_block_metadata: Option<BlockMetadata>,
     /// The [`EntityId`] of the terminal view that this input view is inside.
     terminal_view_id: EntityId,
+    /// The agent session started by `/acp`, if one is running.
+    ///
+    /// Held here so prompts typed into this input reach the agent, and so the
+    /// session ends when the input goes away.
+    acp_session: Option<ModelHandle<crate::ai::acp_session::AcpSessionModel>>,
     view_id: EntityId,
     input_render_state_model_handle: ModelHandle<InputRenderStateModel>,
     workflows_state: WorkflowsState,
@@ -4168,6 +4173,7 @@ impl Input {
             last_user_block_completed: None,
             hoverable_handle: Default::default(),
             terminal_view_id,
+            acp_session: None,
             #[cfg(feature = "local_fs")]
             conn: None,
             predict_am_queries_future_handle: None,

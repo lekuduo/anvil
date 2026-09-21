@@ -20,6 +20,15 @@ use warpui::{Entity, EntityId, ModelContext, SingletonEntity};
 use crate::ai::blocklist::ResponseStreamId;
 use crate::ai::blocklist::history_model::BlocklistAIHistoryModel;
 
+/// An agent that has been spawned but has no conversation yet.
+///
+/// Exists so the fallible part of starting a session — spawning the process —
+/// can happen outside the model, where a failure can be reported to the user.
+pub(crate) struct PendingSession {
+    session: Session,
+    events: UnboundedReceiver<SessionEvent>,
+}
+
 /// One agent session, bound to the conversation it renders into.
 pub(crate) struct AcpSessionModel {
     session: Session,
@@ -37,16 +46,29 @@ pub(crate) struct AcpSessionModel {
 }
 
 impl AcpSessionModel {
-    /// Starts `command` as an agent and opens a conversation for its output.
+    /// Starts `command` as an agent.
+    ///
+    /// Spawning the agent can fail — the command may not exist — so it happens
+    /// before the model is created, letting the caller report the failure
+    /// rather than owning a model with no session behind it.
+    pub(crate) fn spawn_agent(
+        command: &str,
+        cwd: std::path::PathBuf,
+    ) -> anyhow::Result<PendingSession> {
+        let task_id = TaskId(uuid::Uuid::new_v4().to_string());
+        let (session, events) = Session::start(command, cwd, task_id)?;
+        Ok(PendingSession { session, events })
+    }
+
+    /// Opens a conversation for a spawned agent and starts rendering into it.
     ///
     /// The conversation is created up front so the agent has somewhere to
     /// render into from its first message.
-    pub(crate) fn start(
-        command: &str,
-        cwd: std::path::PathBuf,
+    pub(crate) fn new(
+        pending: PendingSession,
         terminal_surface_id: EntityId,
         ctx: &mut ModelContext<Self>,
-    ) -> anyhow::Result<Self> {
+    ) -> Self {
         let conversation_id = BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
             history.start_new_conversation(
                 terminal_surface_id,
@@ -61,19 +83,16 @@ impl AcpSessionModel {
             )
         });
 
-        let task_id = TaskId(uuid::Uuid::new_v4().to_string());
-        let (session, events) = Session::start(command, cwd, task_id)?;
-
         let mut model = Self {
-            session,
+            session: pending.session,
             conversation_id,
             stream_id: ResponseStreamId::for_acp_session(),
             terminal_surface_id,
-            events: Some(events),
+            events: Some(pending.events),
             pending_permission: None,
         };
         model.pump(ctx);
-        Ok(model)
+        model
     }
 
     /// Sends a prompt to the agent.
