@@ -1,5 +1,5 @@
 use agent_client_protocol::schema::v1::{
-    Content, ContentChunk, SessionUpdate, ToolCallUpdateFields, ToolKind,
+    Content, ContentChunk, PermissionOption, SessionUpdate, ToolCallUpdateFields, ToolKind,
 };
 
 use super::*;
@@ -412,5 +412,224 @@ fn a_tool_call_closes_open_prose_so_later_text_lands_below_it() {
 
     // Appending to the message opened before the call would place this text
     // above the tool block rather than after it.
+    assert_eq!(action_kind(&after[0]), "add");
+}
+
+fn permission_request(title: &str) -> RequestPermissionRequest {
+    RequestPermissionRequest::new(
+        "session-1",
+        ToolCallUpdate::new(
+            "call-1",
+            ToolCallUpdateFields::new().title(title.to_owned()),
+        ),
+        vec![
+            PermissionOption::new(
+                "allow-always",
+                "Yes, allow all edits",
+                PermissionOptionKind::AllowAlways,
+            ),
+            PermissionOption::new("allow-once", "Yes", PermissionOptionKind::AllowOnce),
+            PermissionOption::new("reject", "No", PermissionOptionKind::RejectOnce),
+        ],
+    )
+}
+
+/// Pulls the multiple choice out of a rendered permission dialog.
+fn asked_question(action: &ClientAction) -> ask_user_question::Question {
+    let Some(tool_call::Tool::AskUserQuestion(ask)) = added_tool_call(action).tool else {
+        panic!("expected an ask-user-question tool call");
+    };
+    ask.questions
+        .into_iter()
+        .next()
+        .expect("dialog has a question")
+}
+
+fn choices(question: &ask_user_question::Question) -> ask_user_question::MultipleChoice {
+    let Some(ask_user_question::question::QuestionType::MultipleChoice(choice)) =
+        question.question_type.clone()
+    else {
+        panic!("expected a multiple choice question");
+    };
+    choice
+}
+
+#[test]
+fn a_permission_request_becomes_a_dialog_listing_the_agents_options() {
+    let mut translator = translator();
+
+    let actions = translator.request_permission(&permission_request("edit main.rs"));
+
+    // The options are the agent's to define; presenting anything else would
+    // offer the user a choice the agent cannot honour.
+    let choice = choices(&asked_question(&actions[0]));
+    let labels: Vec<_> = choice.options.iter().map(|o| o.label.as_str()).collect();
+    assert_eq!(labels, ["Yes, allow all edits", "Yes", "No"]);
+    assert!(!choice.is_multiselect);
+    assert!(!choice.supports_other);
+}
+
+#[test]
+fn the_dialog_names_what_is_being_approved() {
+    let mut translator = translator();
+
+    let actions = translator.request_permission(&permission_request("edit main.rs"));
+
+    assert_eq!(asked_question(&actions[0]).question, "Allow edit main.rs?");
+}
+
+#[test]
+fn a_request_without_a_title_still_asks_an_answerable_question() {
+    let mut translator = translator();
+
+    let request = RequestPermissionRequest::new(
+        "session-1",
+        ToolCallUpdate::new("call-1", ToolCallUpdateFields::new()),
+        vec![PermissionOption::new(
+            "ok",
+            "Yes",
+            PermissionOptionKind::AllowOnce,
+        )],
+    );
+    let actions = translator.request_permission(&request);
+
+    // A blank prompt would leave the user guessing what they are approving.
+    assert_eq!(asked_question(&actions[0]).question, "Allow this action?");
+}
+
+#[test]
+fn granting_once_is_recommended_over_granting_always() {
+    let mut translator = translator();
+
+    let actions = translator.request_permission(&permission_request("edit main.rs"));
+
+    // Allow-always is listed first here, so highlighting by position would
+    // nudge the user into blanket approval.
+    assert_eq!(
+        choices(&asked_question(&actions[0])).recommended_option_index,
+        1
+    );
+}
+
+#[test]
+fn the_first_option_is_recommended_when_none_grants_a_single_use() {
+    let mut translator = translator();
+
+    let request = RequestPermissionRequest::new(
+        "session-1",
+        ToolCallUpdate::new(
+            "call-1",
+            ToolCallUpdateFields::new().title("run".to_owned()),
+        ),
+        vec![
+            PermissionOption::new("always", "Always", PermissionOptionKind::AllowAlways),
+            PermissionOption::new("never", "Never", PermissionOptionKind::RejectAlways),
+        ],
+    );
+    let actions = translator.request_permission(&request);
+
+    assert_eq!(
+        choices(&asked_question(&actions[0])).recommended_option_index,
+        0
+    );
+}
+
+#[test]
+fn a_request_with_no_options_renders_nothing() {
+    let mut translator = translator();
+
+    let request = RequestPermissionRequest::new(
+        "session-1",
+        ToolCallUpdate::new(
+            "call-1",
+            ToolCallUpdateFields::new().title("run".to_owned()),
+        ),
+        Vec::new(),
+    );
+
+    // A dialog with no choices cannot be answered, and showing one would
+    // strand the turn waiting on an impossible decision.
+    assert!(translator.request_permission(&request).is_empty());
+}
+
+#[test]
+fn the_users_choice_selects_the_option_id_the_agent_offered() {
+    let mut translator = translator();
+
+    translator.request_permission(&permission_request("edit main.rs"));
+    let response = translator.permission_response("call-1", 1);
+
+    // Warp reports a position; ACP expects the id that sat at it.
+    let RequestPermissionOutcome::Selected(selected) = response.outcome else {
+        panic!("expected a selected outcome");
+    };
+    assert_eq!(selected.option_id.to_string(), "allow-once");
+}
+
+#[test]
+fn an_out_of_range_choice_cancels_rather_than_guessing() {
+    let mut translator = translator();
+
+    translator.request_permission(&permission_request("edit main.rs"));
+    let response = translator.permission_response("call-1", 99);
+
+    // Falling back to any option would grant a permission the user never
+    // chose.
+    assert!(matches!(
+        response.outcome,
+        RequestPermissionOutcome::Cancelled
+    ));
+}
+
+#[test]
+fn answering_a_question_that_was_never_asked_cancels() {
+    let mut translator = translator();
+
+    let response = translator.permission_response("never-asked", 0);
+
+    assert!(matches!(
+        response.outcome,
+        RequestPermissionOutcome::Cancelled
+    ));
+}
+
+#[test]
+fn a_dialog_can_only_be_answered_once() {
+    let mut translator = translator();
+
+    translator.request_permission(&permission_request("edit main.rs"));
+    translator.permission_response("call-1", 1);
+    let repeated = translator.permission_response("call-1", 1);
+
+    // A second answer would grant permission the agent is no longer waiting
+    // on, for a decision the user already made.
+    assert!(matches!(
+        repeated.outcome,
+        RequestPermissionOutcome::Cancelled
+    ));
+}
+
+#[test]
+fn ending_a_turn_abandons_an_unanswered_dialog() {
+    let mut translator = translator();
+
+    translator.request_permission(&permission_request("edit main.rs"));
+    translator.end_turn();
+    let response = translator.permission_response("call-1", 1);
+
+    assert!(matches!(
+        response.outcome,
+        RequestPermissionOutcome::Cancelled
+    ));
+}
+
+#[test]
+fn a_permission_dialog_closes_open_prose() {
+    let mut translator = translator();
+
+    translator.translate(&agent_chunk("I need to edit this"));
+    translator.request_permission(&permission_request("edit main.rs"));
+    let after = translator.translate(&agent_chunk("Thanks"));
+
     assert_eq!(action_kind(&after[0]), "add");
 }

@@ -21,7 +21,9 @@
 use std::collections::HashMap;
 
 use agent_client_protocol::schema::v1::{
-    ContentBlock, SessionUpdate, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
+    ContentBlock, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionUpdate, ToolCall, ToolCallContent,
+    ToolCallStatus, ToolCallUpdate,
 };
 use warp_multi_agent_api::call_mcp_tool_result::success;
 use warp_multi_agent_api::client_action::{AddMessagesToTask, AppendToMessageContent};
@@ -32,7 +34,8 @@ use warp_multi_agent_api::message::{
     ToolCallResult as WarpToolCallResult, tool_call,
 };
 use warp_multi_agent_api::{
-    CallMcpToolResult, ClientAction, Message, call_mcp_tool_result, client_action,
+    AskUserQuestion, CallMcpToolResult, ClientAction, Message, ask_user_question,
+    call_mcp_tool_result, client_action,
 };
 
 #[cfg(test)]
@@ -61,6 +64,10 @@ pub struct Translator {
     /// tool call id. A result update names only the call it belongs to, so the
     /// translator has to remember which calls it has already rendered.
     tool_messages: HashMap<String, String>,
+    /// ACP option ids for permission dialogs awaiting an answer, in the order
+    /// they were presented. Warp reports a choice by position, so the ids have
+    /// to be kept to turn that position back into something ACP understands.
+    permission_options: HashMap<String, Vec<String>>,
     /// Generates Warp message ids. Held as a field so tests can make the
     /// output deterministic.
     next_id: Box<dyn FnMut() -> String + Send>,
@@ -93,6 +100,7 @@ impl Translator {
             task_id,
             open_messages: HashMap::new(),
             tool_messages: HashMap::new(),
+            permission_options: HashMap::new(),
             next_id,
         }
     }
@@ -224,6 +232,107 @@ impl Translator {
         }]
     }
 
+    /// Renders a permission request as a question for the user.
+    ///
+    /// This is the one surface where the two protocols genuinely disagree. ACP
+    /// treats permission as an interactive request the agent blocks on; Warp
+    /// records it as an outcome after the client has already decided. So the
+    /// request becomes an `AskUserQuestion` tool call, which Warp renders as a
+    /// dialog and answers with an `AskUserQuestionResult`.
+    ///
+    /// The caller is responsible for feeding the user's choice back to the
+    /// agent — see [`permission_response`]. Nothing here waits.
+    ///
+    /// Returns no actions when the agent offers no options, since a dialog
+    /// with no choices cannot be answered and would strand the turn.
+    ///
+    /// [`permission_response`]: Self::permission_response
+    pub fn request_permission(&mut self, request: &RequestPermissionRequest) -> Vec<ClientAction> {
+        if request.options.is_empty() {
+            return Vec::new();
+        }
+
+        // The dialog interrupts prose for the same reason a tool call does.
+        self.open_messages.clear();
+
+        let question_id = request.tool_call.tool_call_id.to_string();
+        self.permission_options.insert(
+            question_id.clone(),
+            request
+                .options
+                .iter()
+                .map(|option| option.option_id.to_string())
+                .collect(),
+        );
+
+        let message = Message {
+            id: (self.next_id)(),
+            task_id: self.task_id.0.clone(),
+            message: Some(MessageKind::ToolCall(WarpToolCall {
+                tool_call_id: question_id.clone(),
+                tool: Some(tool_call::Tool::AskUserQuestion(AskUserQuestion {
+                    questions: vec![ask_user_question::Question {
+                        question_id,
+                        question: permission_prompt(request),
+                        question_type: Some(
+                            ask_user_question::question::QuestionType::MultipleChoice(
+                                ask_user_question::MultipleChoice {
+                                    options: request
+                                        .options
+                                        .iter()
+                                        .map(|option| ask_user_question::Option {
+                                            label: option.name.clone(),
+                                        })
+                                        .collect(),
+                                    recommended_option_index: recommended_option(request),
+                                    // Permission is one decision, and the
+                                    // options are the agent's to define.
+                                    is_multiselect: false,
+                                    supports_other: false,
+                                },
+                            ),
+                        ),
+                    }],
+                })),
+            })),
+            ..Default::default()
+        };
+
+        vec![ClientAction {
+            action: Some(client_action::Action::AddMessagesToTask(
+                AddMessagesToTask {
+                    task_id: self.task_id.0.clone(),
+                    messages: vec![message],
+                },
+            )),
+        }]
+    }
+
+    /// Converts the user's answer back into the response the agent is waiting
+    /// on.
+    ///
+    /// Warp reports a choice by position in the option list, while ACP
+    /// identifies it by id, so the translator keeps the ids it presented. An
+    /// index outside that list, or a question it never asked, cancels the
+    /// request: answering with the wrong option would grant a permission the
+    /// user did not choose.
+    pub fn permission_response(
+        &mut self,
+        question_id: &str,
+        chosen_index: usize,
+    ) -> RequestPermissionResponse {
+        let outcome = self
+            .permission_options
+            .remove(question_id)
+            .and_then(|options| options.into_iter().nth(chosen_index))
+            .map(|option_id| {
+                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option_id))
+            })
+            .unwrap_or(RequestPermissionOutcome::Cancelled);
+
+        RequestPermissionResponse::new(outcome)
+    }
+
     /// Emits the action that adds `content` to the given stream.
     ///
     /// The first chunk of a stream opens a message; later chunks append to it.
@@ -257,8 +366,7 @@ impl Translator {
         }
     }
 
-    /// Closes every open message so the next chunk starts a fresh one.
-    ///
+    /// Closes every open message so the next chunk starts a fresh one.    ///
     /// Call this when a prompt turn ends. Without it, output from the next
     /// turn would be appended to the previous turn's block.
     ///
@@ -267,6 +375,10 @@ impl Translator {
     pub fn end_turn(&mut self) {
         self.open_messages.clear();
         self.tool_messages.clear();
+        // A dialog left unanswered when the turn ended can no longer be
+        // answered, and keeping its option ids would let a stale index select
+        // a permission for a request the agent has stopped waiting on.
+        self.permission_options.clear();
     }
 }
 
@@ -278,8 +390,34 @@ impl std::fmt::Debug for Translator {
             .field("task_id", &self.task_id)
             .field("open_messages", &self.open_messages)
             .field("tool_messages", &self.tool_messages)
+            .field("permission_options", &self.permission_options)
             .finish_non_exhaustive()
     }
+}
+
+/// Phrases the question shown above a permission dialog.
+///
+/// ACP describes what needs approving through the tool call the request is
+/// attached to, so the title is the most specific thing available. A request
+/// without one still needs a prompt, since the dialog is useless unanswered.
+fn permission_prompt(request: &RequestPermissionRequest) -> String {
+    match request.tool_call.fields.title.as_deref() {
+        Some(title) if !title.is_empty() => format!("Allow {title}?"),
+        _ => "Allow this action?".to_owned(),
+    }
+}
+
+/// Picks which option the dialog highlights.
+///
+/// The safest affirmative answer is the one that grants permission just this
+/// once, so it is preferred over blanket approval. With no such option the
+/// first is highlighted, matching the order the agent chose.
+fn recommended_option(request: &RequestPermissionRequest) -> i32 {
+    request
+        .options
+        .iter()
+        .position(|option| matches!(option.kind, PermissionOptionKind::AllowOnce))
+        .unwrap_or(0) as i32
 }
 
 /// Converts ACP's free-form tool input into the named arguments Warp expects.
