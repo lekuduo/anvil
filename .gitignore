@@ -1,0 +1,9 @@
+/target
+
+# Test-only ACP agents. Anvil drives whatever agent the user has installed;
+# these are just counterparties for probe runs.
+/node_modules
+/package-lock.json
+
+# Upstream SDK sources copied in for reference while building against them.
+/.ref
