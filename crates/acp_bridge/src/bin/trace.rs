@@ -15,7 +15,7 @@
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
-use acp_bridge::{TaskId, Translator};
+use acp_bridge::{TaskId, Translator, describe_action};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
     ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest, RequestPermissionRequest,
@@ -23,7 +23,6 @@ use agent_client_protocol::schema::v1::{
 };
 use agent_client_protocol::{AcpAgent, Agent, ConnectionTo};
 use clap::Parser;
-use warp_multi_agent_api::{ClientAction, client_action};
 
 #[derive(Parser)]
 #[command(name = "acp-trace")]
@@ -58,7 +57,7 @@ async fn main() -> anyhow::Result<()> {
                     .expect("translator mutex poisoned by a panicking handler")
                     .translate(&notification.update);
                 for action in &actions {
-                    println!("{}", describe(action));
+                    println!("{}", describe_action(action));
                 }
                 Ok(())
             },
@@ -71,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
                     .expect("translator mutex poisoned by a panicking handler");
 
                 for action in &translator.request_permission(&request) {
-                    println!("{}", describe(action));
+                    println!("{}", describe_action(action));
                 }
 
                 // Nothing here is interactive, so answer with whatever the
@@ -116,79 +115,4 @@ async fn main() -> anyhow::Result<()> {
         .end_turn();
 
     Ok(())
-}
-
-/// Summarises an action as one line.
-///
-/// The generated protobuf types debug-print across dozens of lines, which
-/// buries the shape being checked. This prints what each action would do to
-/// the conversation instead.
-fn describe(action: &ClientAction) -> String {
-    use warp_multi_agent_api::message::Message as MessageKind;
-
-    let (verb, message) = match &action.action {
-        Some(client_action::Action::AddMessagesToTask(add)) => ("add   ", add.messages.first()),
-        Some(client_action::Action::AppendToMessageContent(append)) => {
-            ("append", append.message.as_ref())
-        }
-        Some(client_action::Action::UpdateTaskMessage(update)) => {
-            ("update", update.message.as_ref())
-        }
-        other => return format!("?      {other:?}"),
-    };
-
-    let Some(message) = message else {
-        return format!("{verb} (no message)");
-    };
-
-    let body = match message.message.as_ref() {
-        Some(MessageKind::AgentOutput(output)) => {
-            format!("agent_output {:?}", truncate(&output.text))
-        }
-        Some(MessageKind::AgentReasoning(reasoning)) => {
-            format!("agent_reasoning {:?}", truncate(&reasoning.reasoning))
-        }
-        Some(MessageKind::ToolCall(call)) => describe_tool_call(call),
-        Some(MessageKind::ToolCallResult(result)) => {
-            format!("tool_call_result {}", result.tool_call_id)
-        }
-        other => format!("{other:?}"),
-    };
-
-    format!("{verb} {body}")
-}
-
-/// Names the tool a call carries, and its arguments or choices.
-fn describe_tool_call(call: &warp_multi_agent_api::message::ToolCall) -> String {
-    use warp_multi_agent_api::message::tool_call::Tool;
-
-    match &call.tool {
-        Some(Tool::CallMcpTool(mcp)) => {
-            let arg_names = mcp
-                .args
-                .as_ref()
-                .map(|args| args.fields.keys().cloned().collect::<Vec<_>>().join(", "))
-                .unwrap_or_default();
-            format!("tool_call {:?} args[{arg_names}]", mcp.name)
-        }
-        Some(Tool::AskUserQuestion(ask)) => {
-            let question = ask
-                .questions
-                .first()
-                .map(|question| question.question.as_str())
-                .unwrap_or("");
-            format!("ask_user_question {question:?}")
-        }
-        other => format!("tool_call {other:?}"),
-    }
-}
-
-/// Shortens streamed text so one chunk stays on one line.
-fn truncate(text: &str) -> String {
-    const LIMIT: usize = 48;
-    let cleaned = text.replace('\n', "\\n");
-    match cleaned.char_indices().nth(LIMIT) {
-        Some((byte, _)) => format!("{}…", &cleaned[..byte]),
-        None => cleaned,
-    }
 }

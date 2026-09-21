@@ -9,6 +9,10 @@ license.workspace = true
 name = "acp-trace"
 path = "src/bin/trace.rs"
 
+[[bin]]
+name = "acp-session"
+path = "src/bin/session_demo.rs"
+
 [dependencies]
 agent-client-protocol = "2.2.0"
 prost-types.workspace = true
@@ -18,4 +22,4 @@ warp_multi_agent_api.workspace = true
 
 anyhow.workspace = true
 clap.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }

@@ -44,6 +44,11 @@ use warp_multi_agent_api::{
 #[path = "lib_tests.rs"]
 mod tests;
 
+pub mod session;
+
+mod describe;
+pub use describe::describe_action;
+
 /// Identifies the Warp task that translated messages are appended to.
 ///
 /// ACP has no notion of tasks — a session is a flat sequence of updates — so
