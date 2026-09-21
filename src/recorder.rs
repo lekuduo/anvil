@@ -35,6 +35,27 @@ pub enum Surface {
 }
 
 impl Surface {
+    /// Every surface Anvil expects to render, in the order the report lists
+    /// them. Reporting the full set — including surfaces a run never saw — is
+    /// what makes a probe result readable: a zero count means "this agent did
+    /// not exercise it here", which is different from "this does not exist".
+    pub fn all() -> [Surface; 12] {
+        [
+            Surface::UserMessage,
+            Surface::AgentMessage,
+            Surface::AgentThought,
+            Surface::ToolCall,
+            Surface::ToolCallUpdate,
+            Surface::Plan,
+            Surface::PermissionRequest,
+            Surface::AvailableCommands,
+            Surface::CurrentMode,
+            Surface::ConfigOption,
+            Surface::SessionInfo,
+            Surface::Usage,
+        ]
+    }
+
     /// Human-readable label used in the report.
     pub fn label(&self) -> &str {
         match self {
@@ -103,20 +124,27 @@ impl Recorder {
 
     /// Renders the observed traffic as a report.
     ///
-    /// Written to stderr so a caller can still pipe the agent's actual answer
-    /// on stdout without the report contaminating it.
+    /// Lists every expected surface, not only the ones that appeared, so a
+    /// reader can tell an unexercised surface from a missing one. Written to
+    /// stderr so a caller can still pipe the agent's actual answer on stdout
+    /// without the report contaminating it.
     pub fn report(&self) -> String {
         let mut out = String::new();
-        out.push_str("\n─── ACP surfaces observed ───\n");
+        out.push_str("\n─── ACP surfaces ───\n");
 
-        if self.counts.is_empty() {
-            out.push_str("(none — the agent sent no session updates)\n");
-            return out;
-        }
-
-        let width = self
+        // Surfaces outside the expected set only appear once seen, so collect
+        // them separately rather than reserving rows for names we cannot know.
+        let unexpected: Vec<_> = self
             .counts
             .keys()
+            .filter(|surface| matches!(surface, Surface::Unclassified(_)))
+            .cloned()
+            .collect();
+
+        let rows: Vec<_> = Surface::all().into_iter().chain(unexpected).collect();
+
+        let width = rows
+            .iter()
             .map(|s| s.label().len())
             .max()
             .unwrap_or(0)
@@ -130,15 +158,28 @@ impl Recorder {
             width = width
         ));
 
-        for (surface, count) in &self.counts {
+        for surface in &rows {
+            let count = self.counts.get(surface).copied().unwrap_or(0);
             let counterpart = surface.warp_counterpart().unwrap_or("— unmapped —");
+            // A dash reads as "nothing here" more clearly than a zero, which
+            // invites being misread as a measurement.
+            let rendered = if count == 0 {
+                "—".to_string()
+            } else {
+                count.to_string()
+            };
             out.push_str(&format!(
                 "{:<width$}  {:>5}  {}\n",
                 surface.label(),
-                count,
+                rendered,
                 counterpart,
                 width = width
             ));
+        }
+
+        if self.counts.is_empty() {
+            out.push_str("\n(the agent sent no session updates)\n");
+            return out;
         }
 
         if !self.tool_kinds.is_empty() {
@@ -182,6 +223,18 @@ mod tests {
         let recorder = Recorder::new();
         assert!(recorder.is_empty());
         assert!(recorder.report().contains("no session updates"));
+    }
+
+    #[test]
+    fn unexercised_surfaces_are_listed_with_a_dash_not_omitted() {
+        let mut recorder = Recorder::new();
+        recorder.record(Surface::AgentMessage);
+
+        let report = recorder.report();
+        // The plan surface never fired, but a reader still needs to see that
+        // it was looked for.
+        assert!(report.contains("plan"));
+        assert!(report.contains("—"));
     }
 
     #[test]

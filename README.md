@@ -33,19 +33,38 @@ npm install --no-save @agentclientprotocol/claude-agent-acp
 
 Add `--verbose` to dump every update in full rather than only tallying it.
 
-### Observed so far
+### What the probe found
 
-Driving Claude Code through `claude-agent-acp`:
+Driving real Claude Code through `claude-agent-acp` 0.79.0, across several
+prompts:
 
-| ACP surface | Anvil UI surface |
-| --- | --- |
-| `agent_message_chunk` | conversation transcript |
-| `tool_call` / `tool_call_update` | tool call block, diff, terminal |
-| `available_commands_update` | slash command menu |
-| `usage_update` | context + cost indicator |
+| ACP surface | Anvil UI surface | Seen |
+| --- | --- | --- |
+| `agent_message_chunk` | conversation transcript | yes |
+| `tool_call` / `tool_call_update` | tool call block, diff, terminal | yes |
+| `permission_request` | permission dialog | yes |
+| `available_commands_update` | slash command menu | yes |
+| `usage_update` | context + cost indicator | yes |
+| `plan` | plan panel | adapter supports it; no probe triggered it |
+| `agent_thought_chunk` | reasoning block | adapter supports it; not triggered |
+| `current_mode_update` | mode indicator | adapter supports it; not triggered |
+| `session_info_update` | conversation title | adapter supports it; not triggered |
 
-Tool calls carry a `kind` (`read`, `edit`, `execute`, `search`, …), which is
-what lets the client render a file read differently from a shell command.
+Two results matter most.
+
+Tool calls carry a `kind` — `read`, `edit`, `execute`, `search` and others —
+which is what lets a client render a file read differently from a shell
+command. A character stream carries no such distinction, which is why a
+terminal cannot do better than printing it.
+
+Permission requests arrive as structured options rather than prose. A real run
+produced three: *Yes*, *Yes, allow all edits during this session*, and *No*,
+each with its own identifier. That is a dialog with three buttons, not a prompt
+asking the user to type a number.
+
+The four unexercised surfaces are implemented by the adapter — they appear in
+its compiled output — but the probe prompts never drove Claude into using them.
+Absence in the table above means "not triggered here", not "not available".
 
 ## License
 
