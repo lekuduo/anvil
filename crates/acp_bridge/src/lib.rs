@@ -20,10 +20,20 @@
 
 use std::collections::HashMap;
 
-use agent_client_protocol::schema::v1::{ContentBlock, SessionUpdate};
+use agent_client_protocol::schema::v1::{
+    ContentBlock, SessionUpdate, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
+};
+use warp_multi_agent_api::call_mcp_tool_result::success;
 use warp_multi_agent_api::client_action::{AddMessagesToTask, AppendToMessageContent};
-use warp_multi_agent_api::message::{AgentOutput, AgentReasoning, Message as MessageKind};
-use warp_multi_agent_api::{ClientAction, Message, client_action};
+use warp_multi_agent_api::message::tool_call::CallMcpTool;
+use warp_multi_agent_api::message::tool_call_result;
+use warp_multi_agent_api::message::{
+    AgentOutput, AgentReasoning, Message as MessageKind, ToolCall as WarpToolCall,
+    ToolCallResult as WarpToolCallResult, tool_call,
+};
+use warp_multi_agent_api::{
+    CallMcpToolResult, ClientAction, Message, call_mcp_tool_result, client_action,
+};
 
 #[cfg(test)]
 #[path = "lib_tests.rs"]
@@ -47,6 +57,10 @@ pub struct Translator {
     /// consecutive chunks of the same kind accumulate into one Warp message
     /// until something else interrupts them.
     open_messages: HashMap<Stream, String>,
+    /// Warp message ids for tool calls that have been announced, keyed by ACP
+    /// tool call id. A result update names only the call it belongs to, so the
+    /// translator has to remember which calls it has already rendered.
+    tool_messages: HashMap<String, String>,
     /// Generates Warp message ids. Held as a field so tests can make the
     /// output deterministic.
     next_id: Box<dyn FnMut() -> String + Send>,
@@ -78,6 +92,7 @@ impl Translator {
         Self {
             task_id,
             open_messages: HashMap::new(),
+            tool_messages: HashMap::new(),
             next_id,
         }
     }
@@ -95,8 +110,118 @@ impl Translator {
             SessionUpdate::AgentThoughtChunk(chunk) => {
                 self.stream_text(Stream::AgentThought, &chunk.content)
             }
+            SessionUpdate::ToolCall(call) => self.open_tool_call(call),
+            SessionUpdate::ToolCallUpdate(update) => self.update_tool_call(update),
             _ => Vec::new(),
         }
+    }
+
+    /// Renders a newly announced tool call.
+    ///
+    /// Warp's tool vocabulary is a closed set of specific tools, while ACP's is
+    /// open: a title, a kind, and free-form input. Every ACP call therefore
+    /// becomes a `CallMCPTool`, the one Warp variant that carries an arbitrary
+    /// name and JSON arguments. Mapping kinds onto Warp's specific variants
+    /// instead would claim more than ACP guarantees — an `execute` call is not
+    /// necessarily a shell command with the fields `RunShellCommand` expects.
+    ///
+    /// A tool call interrupts prose, so any open message is closed first.
+    /// Otherwise text arriving after the call would be appended above it.
+    fn open_tool_call(&mut self, call: &ToolCall) -> Vec<ClientAction> {
+        self.open_messages.clear();
+
+        let message_id = (self.next_id)();
+        self.tool_messages
+            .insert(call.tool_call_id.to_string(), message_id.clone());
+
+        let message = Message {
+            id: message_id,
+            task_id: self.task_id.0.clone(),
+            message: Some(MessageKind::ToolCall(WarpToolCall {
+                tool_call_id: call.tool_call_id.to_string(),
+                tool: Some(tool_call::Tool::CallMcpTool(CallMcpTool {
+                    // ACP's `name` is the programmatic identifier when the
+                    // agent supplies one; `title` is always present but is
+                    // written for people.
+                    name: call.name.clone().unwrap_or_else(|| call.title.clone()),
+                    args: json_to_struct(call.raw_input.as_ref()),
+                    ..Default::default()
+                })),
+            })),
+            ..Default::default()
+        };
+
+        vec![ClientAction {
+            action: Some(client_action::Action::AddMessagesToTask(
+                AddMessagesToTask {
+                    task_id: self.task_id.0.clone(),
+                    messages: vec![message],
+                },
+            )),
+        }]
+    }
+
+    /// Renders the outcome of a tool call once it finishes.
+    ///
+    /// ACP reports progress through the same update type it uses for
+    /// completion, distinguished by status. Only terminal states produce a
+    /// result message; `Pending` and `InProgress` describe a call that is
+    /// still running and have nothing to show yet.
+    fn update_tool_call(&mut self, update: &ToolCallUpdate) -> Vec<ClientAction> {
+        let Some(status) = update.fields.status else {
+            return Vec::new();
+        };
+        if !matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed) {
+            return Vec::new();
+        }
+
+        // A result for a call we never saw announced has nothing to attach to.
+        let tool_call_id = update.tool_call_id.to_string();
+        if !self.tool_messages.contains_key(&tool_call_id) {
+            return Vec::new();
+        }
+
+        let text = update
+            .fields
+            .content
+            .as_ref()
+            .map(|content| tool_content_text(content))
+            .unwrap_or_default();
+
+        let result = match status {
+            ToolCallStatus::Failed => {
+                call_mcp_tool_result::Result::Error(call_mcp_tool_result::Error { message: text })
+            }
+            _ => call_mcp_tool_result::Result::Success(call_mcp_tool_result::Success {
+                results: vec![success::Result {
+                    result: Some(success::result::Result::Text(success::result::Text {
+                        text,
+                    })),
+                }],
+            }),
+        };
+
+        let message = Message {
+            id: (self.next_id)(),
+            task_id: self.task_id.0.clone(),
+            message: Some(MessageKind::ToolCallResult(WarpToolCallResult {
+                tool_call_id,
+                result: Some(tool_call_result::Result::CallMcpTool(CallMcpToolResult {
+                    result: Some(result),
+                })),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+
+        vec![ClientAction {
+            action: Some(client_action::Action::AddMessagesToTask(
+                AddMessagesToTask {
+                    task_id: self.task_id.0.clone(),
+                    messages: vec![message],
+                },
+            )),
+        }]
     }
 
     /// Emits the action that adds `content` to the given stream.
@@ -136,8 +261,12 @@ impl Translator {
     ///
     /// Call this when a prompt turn ends. Without it, output from the next
     /// turn would be appended to the previous turn's block.
+    ///
+    /// Tool calls are forgotten too: a result arriving after the turn that
+    /// requested it has no block left to attach to.
     pub fn end_turn(&mut self) {
         self.open_messages.clear();
+        self.tool_messages.clear();
     }
 }
 
@@ -148,8 +277,75 @@ impl std::fmt::Debug for Translator {
         f.debug_struct("Translator")
             .field("task_id", &self.task_id)
             .field("open_messages", &self.open_messages)
+            .field("tool_messages", &self.tool_messages)
             .finish_non_exhaustive()
     }
+}
+
+/// Converts ACP's free-form tool input into the named arguments Warp expects.
+///
+/// `CallMCPTool` carries a protobuf `Struct`, which models a JSON object.
+/// Input that is not an object — a bare string or array — has no place to go,
+/// so it is dropped rather than forced into a shape it does not have.
+fn json_to_struct(value: Option<&serde_json::Value>) -> Option<prost_types::Struct> {
+    let object = value?.as_object()?;
+    let fields = object
+        .iter()
+        .map(|(key, value)| (key.clone(), json_to_prost(value)))
+        .collect();
+    Some(prost_types::Struct { fields })
+}
+
+/// Converts one JSON value into its protobuf equivalent.
+fn json_to_prost(value: &serde_json::Value) -> prost_types::Value {
+    use prost_types::value::Kind;
+
+    let kind = match value {
+        serde_json::Value::Null => Kind::NullValue(0),
+        serde_json::Value::Bool(flag) => Kind::BoolValue(*flag),
+        // Protobuf's Value models every number as a double. Integers beyond
+        // 2^53 lose precision, which is why the conversion is fallible; such a
+        // number is kept as text rather than silently rounded.
+        serde_json::Value::Number(number) => match number.as_f64() {
+            Some(float) => Kind::NumberValue(float),
+            None => Kind::StringValue(number.to_string()),
+        },
+        serde_json::Value::String(text) => Kind::StringValue(text.clone()),
+        serde_json::Value::Array(items) => Kind::ListValue(prost_types::ListValue {
+            values: items.iter().map(json_to_prost).collect(),
+        }),
+        serde_json::Value::Object(object) => Kind::StructValue(prost_types::Struct {
+            fields: object
+                .iter()
+                .map(|(key, value)| (key.clone(), json_to_prost(value)))
+                .collect(),
+        }),
+    };
+    prost_types::Value { kind: Some(kind) }
+}
+
+/// Flattens a tool call's reported content into displayable text.
+///
+/// ACP content comes in three shapes. Plain content and terminal output are
+/// already text. A diff is not, and rendering it as a diff view needs a Warp
+/// message kind this build does not map yet, so it is summarised by the file
+/// it touches rather than dropped entirely.
+fn tool_content_text(content: &[ToolCallContent]) -> String {
+    content
+        .iter()
+        .filter_map(|item| match item {
+            ToolCallContent::Content(inner) => match &inner.content {
+                ContentBlock::Text(text) => Some(text.text.clone()),
+                _ => None,
+            },
+            ToolCallContent::Diff(diff) => Some(format!("(diff: {})", diff.path.display())),
+            ToolCallContent::Terminal(terminal) => {
+                Some(format!("(terminal: {})", terminal.terminal_id))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Builds the Warp message that carries `text` for `stream`.

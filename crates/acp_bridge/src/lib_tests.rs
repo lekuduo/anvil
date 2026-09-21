@@ -1,4 +1,6 @@
-use agent_client_protocol::schema::v1::{ContentChunk, SessionUpdate};
+use agent_client_protocol::schema::v1::{
+    Content, ContentChunk, SessionUpdate, ToolCallUpdateFields, ToolKind,
+};
 
 use super::*;
 
@@ -201,4 +203,214 @@ fn messages_carry_the_task_they_belong_to() {
             .task_id,
         "task-1"
     );
+}
+
+fn tool_call(id: &'static str, title: &str) -> ToolCall {
+    ToolCall::new(id, title).kind(ToolKind::Execute)
+}
+
+fn finished(id: &'static str, status: ToolCallStatus, text: &str) -> SessionUpdate {
+    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        id,
+        ToolCallUpdateFields::new()
+            .status(status)
+            .content(vec![ToolCallContent::Content(Content::new(text))]),
+    ))
+}
+
+/// Pulls the tool call out of an add action, for asserting on its shape.
+fn added_tool_call(action: &ClientAction) -> WarpToolCall {
+    let Some(client_action::Action::AddMessagesToTask(add)) = &action.action else {
+        panic!("expected an add action");
+    };
+    match add
+        .messages
+        .first()
+        .expect("action carries a message")
+        .message
+        .as_ref()
+    {
+        Some(MessageKind::ToolCall(call)) => call.clone(),
+        other => panic!("expected a tool call message, got {other:?}"),
+    }
+}
+
+/// Pulls the tool call result out of an add action.
+fn added_tool_result(action: &ClientAction) -> WarpToolCallResult {
+    let Some(client_action::Action::AddMessagesToTask(add)) = &action.action else {
+        panic!("expected an add action");
+    };
+    match add
+        .messages
+        .first()
+        .expect("action carries a message")
+        .message
+        .as_ref()
+    {
+        Some(MessageKind::ToolCallResult(result)) => result.clone(),
+        other => panic!("expected a tool call result message, got {other:?}"),
+    }
+}
+
+#[test]
+fn tool_calls_become_generic_mcp_calls() {
+    let mut translator = translator();
+
+    let actions = translator.translate(&SessionUpdate::ToolCall(tool_call("call-1", "Terminal")));
+
+    // Warp's tool vocabulary is a closed set; ACP's is open. Claiming an
+    // execute-kind call is specifically a RunShellCommand would assert fields
+    // ACP never promised.
+    let call = added_tool_call(&actions[0]);
+    assert_eq!(call.tool_call_id, "call-1");
+    assert!(matches!(call.tool, Some(tool_call::Tool::CallMcpTool(_))));
+}
+
+#[test]
+fn a_programmatic_name_is_preferred_over_the_human_title() {
+    let mut translator = translator();
+
+    let actions = translator.translate(&SessionUpdate::ToolCall(
+        tool_call("call-1", "Run a shell command").name(Some("bash".to_owned())),
+    ));
+
+    let Some(tool_call::Tool::CallMcpTool(mcp)) = added_tool_call(&actions[0]).tool else {
+        panic!("expected an MCP tool call");
+    };
+    assert_eq!(mcp.name, "bash");
+}
+
+#[test]
+fn the_title_names_the_call_when_the_agent_supplies_no_name() {
+    let mut translator = translator();
+
+    let actions = translator.translate(&SessionUpdate::ToolCall(tool_call("call-1", "Read File")));
+
+    let Some(tool_call::Tool::CallMcpTool(mcp)) = added_tool_call(&actions[0]).tool else {
+        panic!("expected an MCP tool call");
+    };
+    assert_eq!(mcp.name, "Read File");
+}
+
+#[test]
+fn tool_input_is_carried_across_as_named_arguments() {
+    let mut translator = translator();
+
+    let actions = translator.translate(&SessionUpdate::ToolCall(
+        tool_call("call-1", "Terminal").raw_input(Some(serde_json::json!({
+            "command": "ls",
+            "timeout": 30,
+            "quiet": true,
+        }))),
+    ));
+
+    let Some(tool_call::Tool::CallMcpTool(mcp)) = added_tool_call(&actions[0]).tool else {
+        panic!("expected an MCP tool call");
+    };
+    let args = mcp.args.expect("call carries arguments");
+    assert_eq!(args.fields.len(), 3);
+    assert!(matches!(
+        args.fields["command"].kind,
+        Some(prost_types::value::Kind::StringValue(ref text)) if text == "ls"
+    ));
+    assert!(matches!(
+        args.fields["quiet"].kind,
+        Some(prost_types::value::Kind::BoolValue(true))
+    ));
+}
+
+#[test]
+fn input_that_is_not_an_object_is_dropped_rather_than_reshaped() {
+    let mut translator = translator();
+
+    // Warp's arguments are named fields. A bare string has no field name to
+    // live under, and inventing one would misrepresent the call.
+    let actions = translator.translate(&SessionUpdate::ToolCall(
+        tool_call("call-1", "Terminal").raw_input(Some(serde_json::json!("just a string"))),
+    ));
+
+    let Some(tool_call::Tool::CallMcpTool(mcp)) = added_tool_call(&actions[0]).tool else {
+        panic!("expected an MCP tool call");
+    };
+    assert!(mcp.args.is_none());
+}
+
+#[test]
+fn completion_produces_a_result_carrying_the_output() {
+    let mut translator = translator();
+
+    translator.translate(&SessionUpdate::ToolCall(tool_call("call-1", "Terminal")));
+    let actions = translator.translate(&finished("call-1", ToolCallStatus::Completed, "file.txt"));
+
+    let result = added_tool_result(&actions[0]);
+    assert_eq!(result.tool_call_id, "call-1");
+    let Some(tool_call_result::Result::CallMcpTool(mcp)) = result.result else {
+        panic!("expected an MCP tool result");
+    };
+    let Some(call_mcp_tool_result::Result::Success(success)) = mcp.result else {
+        panic!("expected a successful result");
+    };
+    assert!(matches!(
+        success.results[0].result,
+        Some(success::result::Result::Text(ref text)) if text.text == "file.txt"
+    ));
+}
+
+#[test]
+fn failure_produces_an_error_result_not_a_successful_one() {
+    let mut translator = translator();
+
+    translator.translate(&SessionUpdate::ToolCall(tool_call("call-1", "Terminal")));
+    let actions = translator.translate(&finished(
+        "call-1",
+        ToolCallStatus::Failed,
+        "command not found",
+    ));
+
+    let Some(tool_call_result::Result::CallMcpTool(mcp)) = added_tool_result(&actions[0]).result
+    else {
+        panic!("expected an MCP tool result");
+    };
+    assert!(matches!(
+        mcp.result,
+        Some(call_mcp_tool_result::Result::Error(ref error)) if error.message == "command not found"
+    ));
+}
+
+#[test]
+fn progress_updates_render_nothing_until_the_call_finishes() {
+    let mut translator = translator();
+
+    translator.translate(&SessionUpdate::ToolCall(tool_call("call-1", "Terminal")));
+    let running = translator.translate(&finished("call-1", ToolCallStatus::InProgress, "working"));
+    let pending = translator.translate(&finished("call-1", ToolCallStatus::Pending, ""));
+
+    // A call still running has no outcome to show, and emitting one would put
+    // a premature result block in the transcript.
+    assert!(running.is_empty());
+    assert!(pending.is_empty());
+}
+
+#[test]
+fn a_result_for_an_unannounced_call_is_dropped() {
+    let mut translator = translator();
+
+    // Without a preceding tool_call there is no block for the result to
+    // belong to, so rendering it would produce an orphaned outcome.
+    let actions = translator.translate(&finished("never-seen", ToolCallStatus::Completed, "out"));
+
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn a_tool_call_closes_open_prose_so_later_text_lands_below_it() {
+    let mut translator = translator();
+
+    translator.translate(&agent_chunk("Let me check"));
+    translator.translate(&SessionUpdate::ToolCall(tool_call("call-1", "Terminal")));
+    let after = translator.translate(&agent_chunk("Found it"));
+
+    // Appending to the message opened before the call would place this text
+    // above the tool block rather than after it.
+    assert_eq!(action_kind(&after[0]), "add");
 }
