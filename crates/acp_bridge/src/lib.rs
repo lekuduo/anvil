@@ -33,7 +33,7 @@ use warp_multi_agent_api::message::tool_call::CallMcpTool;
 use warp_multi_agent_api::message::tool_call_result;
 use warp_multi_agent_api::message::{
     AgentOutput, AgentReasoning, Message as MessageKind, ToolCall as WarpToolCall,
-    ToolCallResult as WarpToolCallResult, tool_call,
+    ToolCallResult as WarpToolCallResult, UserQuery, tool_call,
 };
 use warp_multi_agent_api::{
     AskUserQuestion, CallMcpToolResult, ClientAction, Message, ask_user_question,
@@ -129,6 +129,41 @@ impl Translator {
             SessionUpdate::ToolCallUpdate(update) => self.update_tool_call(update),
             _ => Vec::new(),
         }
+    }
+
+    /// Renders a prompt the user sent to the agent.
+    ///
+    /// Agents do not echo prompts back — `user_message_chunk` exists in the
+    /// protocol but neither Claude Code nor Codex was observed sending one.
+    /// Without this the conversation would show answers with no visible
+    /// questions, which reads as a transcript with half of it deleted.
+    ///
+    /// A prompt also closes any open message, since the reply that follows
+    /// belongs below the question rather than inside whatever preceded it.
+    pub fn user_prompt(&mut self, text: &str) -> Vec<ClientAction> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        self.open_messages.clear();
+
+        let message = Message {
+            id: (self.next_id)(),
+            task_id: self.task_id.0.clone(),
+            message: Some(MessageKind::UserQuery(UserQuery {
+                query: text.to_owned(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+
+        vec![ClientAction {
+            action: Some(client_action::Action::AddMessagesToTask(
+                AddMessagesToTask {
+                    task_id: self.task_id.0.clone(),
+                    messages: vec![message],
+                },
+            )),
+        }]
     }
 
     /// Renders a newly announced tool call.

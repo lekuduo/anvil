@@ -737,3 +737,40 @@ fn an_update_carrying_neither_arguments_nor_an_outcome_renders_nothing() {
 
     assert!(actions.is_empty());
 }
+
+#[test]
+fn a_prompt_is_rendered_as_the_users_question() {
+    let mut translator = translator();
+
+    let actions = translator.user_prompt("what does this crate do?");
+
+    let Some(client_action::Action::AddMessagesToTask(add)) = &actions[0].action else {
+        panic!("expected an add action");
+    };
+    let message = add.messages.first().expect("action carries a message");
+    let Some(MessageKind::UserQuery(query)) = &message.message else {
+        panic!("expected a user query message");
+    };
+    assert_eq!(query.query, "what does this crate do?");
+}
+
+#[test]
+fn a_prompt_closes_open_output_so_the_reply_lands_below_it() {
+    let mut translator = translator();
+
+    translator.translate(&agent_chunk("answering the first question"));
+    translator.user_prompt("and another thing?");
+    let reply = translator.translate(&agent_chunk("answering the second"));
+
+    // Appending to the message opened before the prompt would place the new
+    // reply above the question it answers.
+    assert_eq!(action_kind(&reply[0]), "add");
+}
+
+#[test]
+fn an_empty_prompt_renders_nothing() {
+    let mut translator = translator();
+
+    // Submitting an empty input is a stray keypress, not a question.
+    assert!(translator.user_prompt("").is_empty());
+}

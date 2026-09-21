@@ -26,6 +26,9 @@ pub fn describe_action(action: &ClientAction) -> String {
     };
 
     let body = match message.message.as_ref() {
+        Some(MessageKind::UserQuery(query)) => {
+            format!("user_query {:?}", truncate(&query.query))
+        }
         Some(MessageKind::AgentOutput(output)) => {
             format!("agent_output {:?}", truncate(&output.text))
         }

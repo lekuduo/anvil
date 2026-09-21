@@ -14887,6 +14887,13 @@ impl Input {
         zero_state_prompt_suggestion_type: Option<ZeroStatePromptSuggestionType>,
         ctx: &mut ViewContext<Self>,
     ) {
+        // A running local agent takes the prompt instead of Warp's own. The
+        // two cannot both answer, and the one the user started explicitly is
+        // the one they meant.
+        if self.submit_to_acp_session(ctx) {
+            return;
+        }
+
         self.editor.update(ctx, |editor, ctx| {
             editor.abort_attached_images_future_handle(ctx);
         });
@@ -15023,6 +15030,29 @@ impl Input {
                 )
             });
         }
+    }
+
+    /// Sends the input to a running local agent, if one is running.
+    ///
+    /// Returns whether the prompt was handled, which tells the caller to stop
+    /// rather than also sending it to Warp's own agent.
+    fn submit_to_acp_session(&mut self, ctx: &mut ViewContext<Self>) -> bool {
+        let Some(session) = self.acp_session.clone() else {
+            return false;
+        };
+
+        let prompt = self.editor.as_ref(ctx).buffer_text(ctx).trim().to_owned();
+        // An empty submission is a stray keypress rather than a question, and
+        // sending it would start a turn the agent has nothing to answer.
+        if prompt.is_empty() {
+            return false;
+        }
+
+        session.update(ctx, |session, _ctx| session.prompt(prompt));
+
+        // Clears the input, the same way a query to Warp's own agent does.
+        ctx.emit(Event::ExecuteAIQuery);
+        true
     }
 
     /// Send the given query to the session sharer for them to execute on their machine.

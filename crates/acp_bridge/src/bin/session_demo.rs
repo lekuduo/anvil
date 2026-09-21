@@ -24,8 +24,9 @@ struct Cli {
     #[arg(short, long)]
     command: String,
 
-    /// Prompt to send once the session is open.
-    prompt: String,
+    /// Prompt to send once the session is open. Repeat to send several in
+    /// turn, which is how a multi-turn conversation is checked.
+    prompt: Vec<String>,
 
     /// Which option to pick when the agent asks permission.
     #[arg(long, default_value_t = 0)]
@@ -42,7 +43,11 @@ fn main() -> anyhow::Result<()> {
         TaskId("session-task".to_owned()),
     )?;
 
-    session.send(SessionCommand::Prompt(cli.prompt))?;
+    let mut prompts = cli.prompt.into_iter();
+    let Some(first) = prompts.next() else {
+        anyhow::bail!("give at least one prompt to send");
+    };
+    session.send(SessionCommand::Prompt(first))?;
 
     // The session runs on its own runtime, so this thread only has to drain
     // events — exactly what the UI thread will do.
@@ -68,9 +73,12 @@ fn main() -> anyhow::Result<()> {
             }
             SessionEvent::TurnEnded => {
                 eprintln!("▸ turn ended");
-                // One prompt per run, so nothing is left to wait for. Dropping
-                // the session closes the agent.
-                break;
+                match prompts.next() {
+                    // Sending the next prompt on the same session is what
+                    // shows whether the agent carries context between turns.
+                    Some(next) => session.send(SessionCommand::Prompt(next))?,
+                    None => break,
+                }
             }
             SessionEvent::Closed { error } => {
                 match error {

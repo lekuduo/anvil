@@ -96,7 +96,11 @@ impl AcpSessionModel {
     }
 
     /// Sends a prompt to the agent.
-    pub(crate) fn prompt(&self, text: String) {
+    ///
+    /// The prompt appears in the conversation as it is sent: the session
+    /// renders it before the agent starts answering, so a reader sees the
+    /// question above the reply rather than a reply to nothing.
+    pub(crate) fn prompt(&mut self, text: String) {
         if let Err(error) = self.session.send(SessionCommand::Prompt(text)) {
             log::warn!("could not send a prompt to the agent session: {error}");
         }

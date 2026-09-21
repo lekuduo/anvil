@@ -207,6 +207,12 @@ async fn run_session(
                     continue;
                 };
 
+                // Show the question before the answer starts arriving.
+                let asked = lock(&translator).user_prompt(&prompt);
+                if !asked.is_empty() {
+                    let _ = turn_events.send(SessionEvent::Actions(asked));
+                }
+
                 connection
                     .send_request(PromptRequest::new(
                         session.session_id.clone(),
