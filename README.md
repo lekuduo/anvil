@@ -24,10 +24,13 @@ depends on — whether ACP carries enough structure to drive a rich UI.
 
 ```bash
 cargo build
+
+# Either harness works; Anvil does not care which.
 npm install --no-save @agentclientprotocol/claude-agent-acp
+npm install --no-save @agentclientprotocol/codex-acp
 
 ./target/debug/anvil \
-  --command "./node_modules/.bin/claude-agent-acp" \
+  --command "./node_modules/.bin/codex-acp" \
   "List the Rust source files here and say what this project does."
 ```
 
@@ -35,26 +38,27 @@ Add `--verbose` to dump every update in full rather than only tallying it.
 
 ### What the probe found
 
-Driving real Claude Code through `claude-agent-acp` 0.79.0, across several
-prompts:
+The same binary drives Claude Code and Codex with no code change — only a
+different `--command`. That is the thesis, and it holds.
 
-| ACP surface | Anvil UI surface | Seen |
-| --- | --- | --- |
-| `agent_message_chunk` | conversation transcript | yes |
-| `tool_call` / `tool_call_update` | tool call block, diff, terminal | yes |
-| `permission_request` | permission dialog | yes |
-| `available_commands_update` | slash command menu | yes |
-| `usage_update` | context + cost indicator | yes |
-| `plan` | plan panel | adapter supports it; no probe triggered it |
-| `agent_thought_chunk` | reasoning block | adapter supports it; not triggered |
-| `current_mode_update` | mode indicator | adapter supports it; not triggered |
-| `session_info_update` | conversation title | adapter supports it; not triggered |
+| ACP surface | Anvil UI surface | Claude | Codex |
+| --- | --- | --- | --- |
+| `agent_message_chunk` | conversation transcript | yes | yes |
+| `tool_call` / `tool_call_update` | tool call block, diff, terminal | yes | yes |
+| `usage_update` | context + cost indicator | yes | yes |
+| `available_commands_update` | slash command menu | yes | yes |
+| `permission_request` | permission dialog | yes | — |
+| `agent_thought_chunk` | reasoning block | — | yes |
+| `session_info_update` | conversation title | — | yes |
+| `plan` | plan panel | — | — |
+| `current_mode_update` | mode indicator | — | — |
+| `config_option_update` | model / config selector | — | — |
 
-Two results matter most.
+Three results matter.
 
-Tool calls carry a `kind` — `read`, `edit`, `execute`, `search` and others —
-which is what lets a client render a file read differently from a shell
-command. A character stream carries no such distinction, which is why a
+Tool calls carry a `kind` — `read`, `edit`, `execute` and `search` have all
+appeared — which is what lets a client render a file read differently from a
+shell command. A character stream carries no such distinction, which is why a
 terminal cannot do better than printing it.
 
 Permission requests arrive as structured options rather than prose. A real run
@@ -62,9 +66,16 @@ produced three: *Yes*, *Yes, allow all edits during this session*, and *No*,
 each with its own identifier. That is a dialog with three buttons, not a prompt
 asking the user to type a number.
 
-The four unexercised surfaces are implemented by the adapter — they appear in
-its compiled output — but the probe prompts never drove Claude into using them.
-Absence in the table above means "not triggered here", not "not available".
+The two harnesses exercise different surfaces for comparable prompts. Codex
+streams reasoning and session metadata that Claude does not; Claude asked for
+permission where Codex did not. A client cannot assume any particular surface
+will arrive, which is why the report lists all of them.
+
+`plan` stayed silent across six runs, including prompts that named the
+`update_plan` tool outright. Both adapters implement it — the string appears in
+their compiled output — so this is a matter of models rarely choosing to use
+their planning tool, not of protocol reach. A plan panel is worth building, but
+should not be assumed to be the primary surface.
 
 ## License
 

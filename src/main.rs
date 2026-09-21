@@ -52,6 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let notification_recorder = Arc::clone(&recorder);
     let permission_recorder = Arc::clone(&recorder);
+    let session_recorder = Arc::clone(&recorder);
     let verbose = cli.verbose;
 
     let outcome = agent_client_protocol::Client
@@ -112,6 +113,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .block_task()
                 .await?;
             eprintln!("▸ initialized: {:?}", init.agent_info);
+
+            if let Some(info) = &init.agent_info {
+                session_recorder
+                    .lock()
+                    .expect("recorder mutex poisoned by a panicking handler")
+                    .set_agent(format!("{} {}", info.name, info.version));
+            }
 
             let cwd = std::env::current_dir().map_err(|error| {
                 agent_client_protocol::Error::internal_error()

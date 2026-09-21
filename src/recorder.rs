@@ -98,6 +98,10 @@ impl Surface {
 /// Counts of each surface seen during one probe run.
 #[derive(Debug, Default)]
 pub struct Recorder {
+    /// How the agent identified itself at initialize. A report is only
+    /// meaningful next to the harness that produced it — different harnesses
+    /// exercise different surfaces for the same prompt.
+    agent: Option<String>,
     counts: BTreeMap<Surface, usize>,
     /// Tool kinds reported by the agent, e.g. `read`, `edit`, `execute`.
     /// Recorded separately because a single `tool_call` surface can drive very
@@ -108,6 +112,10 @@ pub struct Recorder {
 impl Recorder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_agent(&mut self, agent: impl Into<String>) {
+        self.agent = Some(agent.into());
     }
 
     pub fn record(&mut self, surface: Surface) {
@@ -130,7 +138,10 @@ impl Recorder {
     /// without the report contaminating it.
     pub fn report(&self) -> String {
         let mut out = String::new();
-        out.push_str("\n─── ACP surfaces ───\n");
+        match &self.agent {
+            Some(agent) => out.push_str(&format!("\n─── ACP surfaces · {agent} ───\n")),
+            None => out.push_str("\n─── ACP surfaces ───\n"),
+        }
 
         // Surfaces outside the expected set only appear once seen, so collect
         // them separately rather than reserving rows for names we cannot know.
@@ -235,6 +246,15 @@ mod tests {
         // it was looked for.
         assert!(report.contains("plan"));
         assert!(report.contains("—"));
+    }
+
+    #[test]
+    fn report_names_the_agent_that_produced_it() {
+        let mut recorder = Recorder::new();
+        recorder.set_agent("codex-acp 1.12.0");
+        recorder.record(Surface::AgentMessage);
+
+        assert!(recorder.report().contains("codex-acp 1.12.0"));
     }
 
     #[test]
