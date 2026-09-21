@@ -1,0 +1,13 @@
+[package]
+name = "acp_bridge"
+authors = ["Warp Team <dev@warp.dev>"]
+edition = "2024"
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+agent-client-protocol = "2.2.0"
+prost-types.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+warp_multi_agent_api.workspace = true
