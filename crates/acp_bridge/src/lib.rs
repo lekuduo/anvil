@@ -26,7 +26,9 @@ use agent_client_protocol::schema::v1::{
     ToolCallStatus, ToolCallUpdate,
 };
 use warp_multi_agent_api::call_mcp_tool_result::success;
-use warp_multi_agent_api::client_action::{AddMessagesToTask, AppendToMessageContent};
+use warp_multi_agent_api::client_action::{
+    AddMessagesToTask, AppendToMessageContent, UpdateTaskMessage,
+};
 use warp_multi_agent_api::message::tool_call::CallMcpTool;
 use warp_multi_agent_api::message::tool_call_result;
 use warp_multi_agent_api::message::{
@@ -169,67 +171,88 @@ impl Translator {
         }]
     }
 
-    /// Renders the outcome of a tool call once it finishes.
+    /// Renders what an update says about a tool call in flight.
     ///
-    /// ACP reports progress through the same update type it uses for
-    /// completion, distinguished by status. Only terminal states produce a
-    /// result message; `Pending` and `InProgress` describe a call that is
-    /// still running and have nothing to show yet.
+    /// ACP reports a call's arguments and its outcome through the same update
+    /// type, so one update can carry either or both.
+    ///
+    /// Arguments arrive late. A call is announced as soon as the agent decides
+    /// to make it, which is before the model has finished writing its input —
+    /// that is what `Pending` means. Live traffic from both Claude Code and
+    /// Codex announces calls with an empty input object and fills it in on a
+    /// later update, so a translator that only read the announcement would
+    /// render every tool call with no arguments at all.
+    ///
+    /// Outcomes only exist once the call reaches a terminal status. `Pending`
+    /// and `InProgress` describe a call that is still running and have nothing
+    /// to show.
     fn update_tool_call(&mut self, update: &ToolCallUpdate) -> Vec<ClientAction> {
-        let Some(status) = update.fields.status else {
-            return Vec::new();
-        };
-        if !matches!(status, ToolCallStatus::Completed | ToolCallStatus::Failed) {
-            return Vec::new();
-        }
-
-        // A result for a call we never saw announced has nothing to attach to.
+        // An update for a call we never saw announced has nothing to attach to.
         let tool_call_id = update.tool_call_id.to_string();
-        if !self.tool_messages.contains_key(&tool_call_id) {
+        let Some(message_id) = self.tool_messages.get(&tool_call_id).cloned() else {
             return Vec::new();
-        }
-
-        let text = update
-            .fields
-            .content
-            .as_ref()
-            .map(|content| tool_content_text(content))
-            .unwrap_or_default();
-
-        let result = match status {
-            ToolCallStatus::Failed => {
-                call_mcp_tool_result::Result::Error(call_mcp_tool_result::Error { message: text })
-            }
-            _ => call_mcp_tool_result::Result::Success(call_mcp_tool_result::Success {
-                results: vec![success::Result {
-                    result: Some(success::result::Result::Text(success::result::Text {
-                        text,
-                    })),
-                }],
-            }),
         };
 
-        let message = Message {
-            id: (self.next_id)(),
-            task_id: self.task_id.0.clone(),
-            message: Some(MessageKind::ToolCallResult(WarpToolCallResult {
-                tool_call_id,
-                result: Some(tool_call_result::Result::CallMcpTool(CallMcpToolResult {
-                    result: Some(result),
+        let mut actions = Vec::new();
+
+        if let Some(args) = json_to_struct(update.fields.raw_input.as_ref()) {
+            actions.push(update_arguments_action(
+                &self.task_id,
+                message_id,
+                &tool_call_id,
+                args,
+            ));
+        }
+
+        if let Some(status @ (ToolCallStatus::Completed | ToolCallStatus::Failed)) =
+            update.fields.status
+        {
+            let text = update
+                .fields
+                .content
+                .as_ref()
+                .map(|content| tool_content_text(content))
+                .unwrap_or_default();
+
+            let result = match status {
+                ToolCallStatus::Failed => {
+                    call_mcp_tool_result::Result::Error(call_mcp_tool_result::Error {
+                        message: text,
+                    })
+                }
+                _ => call_mcp_tool_result::Result::Success(call_mcp_tool_result::Success {
+                    results: vec![success::Result {
+                        result: Some(success::result::Result::Text(success::result::Text {
+                            text,
+                        })),
+                    }],
+                }),
+            };
+
+            let message = Message {
+                id: (self.next_id)(),
+                task_id: self.task_id.0.clone(),
+                message: Some(MessageKind::ToolCallResult(WarpToolCallResult {
+                    tool_call_id,
+                    result: Some(tool_call_result::Result::CallMcpTool(CallMcpToolResult {
+                        result: Some(result),
+                    })),
+                    ..Default::default()
                 })),
                 ..Default::default()
-            })),
-            ..Default::default()
-        };
+            };
 
-        vec![ClientAction {
-            action: Some(client_action::Action::AddMessagesToTask(
-                AddMessagesToTask {
-                    task_id: self.task_id.0.clone(),
-                    messages: vec![message],
-                },
-            )),
-        }]
+            actions.push(ClientAction {
+                action: Some(client_action::Action::AddMessagesToTask(
+                    AddMessagesToTask {
+                        task_id: self.task_id.0.clone(),
+                        messages: vec![message],
+                    },
+                )),
+            });
+        }
+
+        actions
     }
 
     /// Renders a permission request as a question for the user.
@@ -418,6 +441,41 @@ fn recommended_option(request: &RequestPermissionRequest) -> i32 {
         .iter()
         .position(|option| matches!(option.kind, PermissionOptionKind::AllowOnce))
         .unwrap_or(0) as i32
+}
+
+/// Builds the action that fills in a tool call's arguments after the fact.
+///
+/// Each update carries the input the agent has written so far in full, not a
+/// delta, so the arguments are replaced rather than merged. A field mask keeps
+/// the update to that one field, leaving the tool's name and identity alone.
+fn update_arguments_action(
+    task_id: &TaskId,
+    message_id: String,
+    tool_call_id: &str,
+    args: prost_types::Struct,
+) -> ClientAction {
+    ClientAction {
+        action: Some(client_action::Action::UpdateTaskMessage(
+            UpdateTaskMessage {
+                task_id: task_id.0.clone(),
+                message: Some(Message {
+                    id: message_id,
+                    task_id: task_id.0.clone(),
+                    message: Some(MessageKind::ToolCall(WarpToolCall {
+                        tool_call_id: tool_call_id.to_owned(),
+                        tool: Some(tool_call::Tool::CallMcpTool(CallMcpTool {
+                            args: Some(args),
+                            ..Default::default()
+                        })),
+                    })),
+                    ..Default::default()
+                }),
+                mask: Some(prost_types::FieldMask {
+                    paths: vec!["tool_call.call_mcp_tool.args".to_owned()],
+                }),
+            },
+        )),
+    }
 }
 
 /// Converts ACP's free-form tool input into the named arguments Warp expects.

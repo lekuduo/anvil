@@ -633,3 +633,107 @@ fn a_permission_dialog_closes_open_prose() {
 
     assert_eq!(action_kind(&after[0]), "add");
 }
+
+#[test]
+fn arguments_arriving_after_the_announcement_are_filled_in() {
+    let mut translator = translator();
+
+    // Both Claude Code and Codex announce a call with an empty input object
+    // and send the real arguments on a later update, because the model is
+    // still writing them when the call is announced.
+    translator.translate(&SessionUpdate::ToolCall(
+        tool_call("call-1", "Bash").raw_input(Some(serde_json::json!({}))),
+    ));
+    let actions = translator.translate(&SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        "call-1",
+        ToolCallUpdateFields::new()
+            .status(ToolCallStatus::InProgress)
+            .raw_input(Some(serde_json::json!({"command": "ls -la"}))),
+    )));
+
+    let Some(client_action::Action::UpdateTaskMessage(update)) = &actions[0].action else {
+        panic!("expected the tool call to be updated, got {:?}", actions[0]);
+    };
+    // Updating anything but the arguments would clobber the tool's name.
+    assert_eq!(
+        update.mask.as_ref().expect("update carries a mask").paths,
+        ["tool_call.call_mcp_tool.args"]
+    );
+    let Some(MessageKind::ToolCall(call)) = update
+        .message
+        .as_ref()
+        .expect("update carries a message")
+        .message
+        .as_ref()
+    else {
+        panic!("expected a tool call message");
+    };
+    let Some(tool_call::Tool::CallMcpTool(mcp)) = &call.tool else {
+        panic!("expected an MCP tool call");
+    };
+    assert!(matches!(
+        mcp.args.as_ref().expect("call carries arguments").fields["command"].kind,
+        Some(prost_types::value::Kind::StringValue(ref text)) if text == "ls -la"
+    ));
+}
+
+#[test]
+fn the_update_targets_the_message_the_announcement_created() {
+    let mut translator = translator();
+
+    translator.translate(&SessionUpdate::ToolCall(tool_call("call-1", "Bash")));
+    let actions = translator.translate(&SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        "call-1",
+        ToolCallUpdateFields::new().raw_input(Some(serde_json::json!({"command": "ls"}))),
+    )));
+
+    let Some(client_action::Action::UpdateTaskMessage(update)) = &actions[0].action else {
+        panic!("expected a message update");
+    };
+    assert_eq!(
+        update
+            .message
+            .as_ref()
+            .expect("update carries a message")
+            .id,
+        "msg-1"
+    );
+}
+
+#[test]
+fn an_update_can_carry_both_arguments_and_an_outcome() {
+    let mut translator = translator();
+
+    translator.translate(&SessionUpdate::ToolCall(tool_call("call-1", "Bash")));
+    let actions = translator.translate(&SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        "call-1",
+        ToolCallUpdateFields::new()
+            .status(ToolCallStatus::Completed)
+            .raw_input(Some(serde_json::json!({"command": "ls"})))
+            .content(vec![ToolCallContent::Content(Content::new("file.txt"))]),
+    )));
+
+    // Dropping either would lose the arguments or the output.
+    assert_eq!(actions.len(), 2);
+    assert!(matches!(
+        actions[0].action,
+        Some(client_action::Action::UpdateTaskMessage(_))
+    ));
+    assert!(matches!(
+        actions[1].action,
+        Some(client_action::Action::AddMessagesToTask(_))
+    ));
+}
+
+#[test]
+fn an_update_carrying_neither_arguments_nor_an_outcome_renders_nothing() {
+    let mut translator = translator();
+
+    translator.translate(&SessionUpdate::ToolCall(tool_call("call-1", "Bash")));
+    let actions = translator.translate(&SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        "call-1",
+        ToolCallUpdateFields::new().status(ToolCallStatus::InProgress),
+    )));
+
+    assert!(actions.is_empty());
+}
