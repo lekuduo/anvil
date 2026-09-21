@@ -50,6 +50,7 @@ test = false
 
 [dependencies]
 addr = "0.15.6"
+acp_bridge.workspace = true
 ai.workspace = true
 ai_types.workspace = true
 alphanumeric-sort = "1.5.7"

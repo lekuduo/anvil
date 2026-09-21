@@ -233,6 +233,16 @@ impl ResponseStreamId {
         Self(format!("{}-{}", init_event.request_id, Uuid::new_v4()))
     }
 
+    /// Identifies output produced locally by an agent speaking the Agent
+    /// Client Protocol.
+    ///
+    /// Such a session has no server request behind it, so there is no request
+    /// id to derive an identifier from — the stream exists only on this
+    /// machine, for as long as the agent process does.
+    pub fn for_acp_session() -> Self {
+        Self(format!("acp-{}", Uuid::new_v4()))
+    }
+
     #[cfg(test)]
     pub fn new_for_test() -> Self {
         Self(Uuid::new_v4().to_string())
