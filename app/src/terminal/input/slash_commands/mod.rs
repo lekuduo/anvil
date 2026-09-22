@@ -485,17 +485,28 @@ impl Input {
         // Handle the slash command action based on its kind
         match command.kind {
             SlashCommandKind::AcpAgent => {
-                let Some(agent_command) = argument.map(String::as_str).filter(|a| !a.is_empty())
-                else {
+                let Some(argument) = argument.map(String::as_str).filter(|a| !a.is_empty()) else {
                     show_error_toast(
-                        format!("{} needs the command that starts the agent", command.name),
+                        format!(
+                            "{} needs a harness name, such as claude or codex",
+                            command.name
+                        ),
                         ctx,
                     );
                     return true;
                 };
 
+                // A harness name is resolved to the adapter that makes it
+                // speak ACP. Anything else is taken as the command to run, so
+                // an agent Warp has no name for can still be started.
+                let agent_command =
+                    <Harness as clap::ValueEnum>::from_str(argument, /*ignore_case*/ true)
+                        .ok()
+                        .and_then(crate::ai::acp_session::acp_command_for)
+                        .unwrap_or_else(|| argument.to_owned());
+
                 let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
-                match crate::ai::acp_session::AcpSessionModel::spawn_agent(agent_command, cwd) {
+                match crate::ai::acp_session::AcpSessionModel::spawn_agent(&agent_command, cwd) {
                     Ok(pending) => {
                         let terminal_surface_id = self.terminal_view_id;
                         self.acp_session = Some(ctx.add_model(|ctx| {

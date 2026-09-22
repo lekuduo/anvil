@@ -15,10 +15,71 @@ use acp_bridge::session::{Session, SessionCommand, SessionEvent};
 use ai::skills::SkillPathOrigin;
 use ai_types::AIConversationId;
 use tokio::sync::mpsc::UnboundedReceiver;
+use warp_cli::agent::Harness;
 use warpui::{Entity, EntityId, ModelContext, SingletonEntity};
 
 use crate::ai::blocklist::ResponseStreamId;
 use crate::ai::blocklist::history_model::BlocklistAIHistoryModel;
+
+#[cfg(test)]
+#[path = "acp_session_tests.rs"]
+mod tests;
+
+/// How a harness is started as an ACP agent.
+///
+/// Harnesses speak their own protocols natively; an adapter translates one
+/// into ACP. Most ship as npm packages, so the adapter is either already on
+/// `PATH` or fetched on demand by `npx`.
+struct AcpAdapter {
+    /// Executable to look for on `PATH`.
+    binary: &'static str,
+    /// npm package to fall back to when the binary is not installed.
+    package: &'static str,
+}
+
+/// The adapter that makes `harness` speak ACP, if one exists.
+///
+/// Warp's own harness has no adapter: it is not a local process, and reaching
+/// it is what the native agent already does.
+fn acp_adapter_for(harness: Harness) -> Option<AcpAdapter> {
+    match harness {
+        Harness::Claude => Some(AcpAdapter {
+            binary: "claude-agent-acp",
+            package: "@agentclientprotocol/claude-agent-acp",
+        }),
+        Harness::Codex => Some(AcpAdapter {
+            binary: "codex-acp",
+            package: "@agentclientprotocol/codex-acp",
+        }),
+        // Gemini CLI and OpenCode implement ACP themselves rather than
+        // through an adapter, so they are started directly.
+        Harness::Gemini => Some(AcpAdapter {
+            binary: "gemini",
+            package: "@google/gemini-cli",
+        }),
+        Harness::OpenCode => Some(AcpAdapter {
+            binary: "opencode",
+            package: "opencode-ai",
+        }),
+        Harness::Oz | Harness::Unknown => None,
+    }
+}
+
+/// Builds the command that starts `harness` as an ACP agent.
+///
+/// Prefers an installed binary so a user who has set one up gets theirs, and
+/// falls back to fetching the package with `npx` so the harness works without
+/// a separate install step.
+pub(crate) fn acp_command_for(harness: Harness) -> Option<String> {
+    let adapter = acp_adapter_for(harness)?;
+
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(path) = warp_util::path::resolve_executable(adapter.binary) {
+        return Some(path.display().to_string());
+    }
+
+    Some(format!("npx --yes {}", adapter.package))
+}
 
 /// An agent that has been spawned but has no conversation yet.
 ///
