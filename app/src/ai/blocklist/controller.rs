@@ -214,7 +214,7 @@ pub struct RequestInput {
 
 impl RequestInput {
     #[allow(clippy::too_many_arguments)]
-    fn for_task(
+    pub(crate) fn for_task(
         inputs: Vec<AIAgentInput>,
         task_id: TaskId,
         active_session: &ModelHandle<ActiveSession>,
@@ -3087,6 +3087,99 @@ impl BlocklistAIController {
     }
 
     /// Clears finished action results for a conversation. Used when reverting.
+    /// Opens an exchange for output produced by a local ACP agent.
+    ///
+    /// Warp ties agent output to an exchange, which a request creates. An ACP
+    /// agent produces output without Warp having sent a request, so one is
+    /// opened with no inputs — the same way a shared session does when
+    /// replaying output it did not ask for. Without this, every action the
+    /// agent produces is rejected as belonging to no pending request.
+    /// Closes an exchange opened for a local ACP agent.
+    ///
+    /// Warp treats an open exchange as a response still arriving and refuses
+    /// new input while one is outstanding, so a turn that never closes leaves
+    /// the conversation unable to accept the next question.
+    pub(crate) fn close_acp_exchange(
+        &mut self,
+        conversation_id: AIConversationId,
+        stream_id: &ResponseStreamId,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let terminal_surface_id = self.terminal_surface_id;
+        BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+            history.mark_response_stream_completed_successfully(
+                stream_id,
+                conversation_id,
+                terminal_surface_id,
+                ctx,
+            );
+        });
+    }
+
+    pub(crate) fn open_acp_exchange(
+        &mut self,
+        conversation_id: AIConversationId,
+        task_id: TaskId,
+        stream_id: ResponseStreamId,
+        prompt: Option<String>,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let scope = ResolvedTeamScope::from_scope(&self.team_context(ctx));
+        // The exchange shows its input as the question above the answer, so a
+        // turn opened with none renders a reply to nothing.
+        let inputs = prompt
+            .map(|query| {
+                vec![AIAgentInput::UserQuery {
+                    query,
+                    context: Arc::from([]),
+                    static_query_type: None,
+                    referenced_attachments: HashMap::new(),
+                    user_query_mode: UserQueryMode::default(),
+                    running_command: None,
+                    intended_agent: None,
+                    base: None,
+                }]
+            })
+            .unwrap_or_default();
+        let request_input = RequestInput::for_task(
+            inputs,
+            task_id,
+            &self.active_session,
+            self.get_current_response_initiator(),
+            conversation_id,
+            self.terminal_surface_id,
+            &scope,
+            ctx,
+        );
+        let terminal_surface_id = self.terminal_surface_id;
+        BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+            if let Err(error) = history.update_conversation_for_new_request_input(
+                request_input,
+                stream_id.clone(),
+                terminal_surface_id,
+                ctx,
+            ) {
+                log::warn!("could not open an exchange for the agent: {error}");
+                return;
+            }
+
+            // The exchange exists but its output is not ready to receive
+            // anything until the stream announces itself, which is the first
+            // thing Warp's own responses do.
+            history.initialize_output_for_response_stream(
+                &stream_id,
+                conversation_id,
+                terminal_surface_id,
+                warp_multi_agent_api::response_event::StreamInit {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    conversation_id: conversation_id.to_string(),
+                    run_id: String::new(),
+                },
+                ctx,
+            );
+        });
+    }
+
     pub fn clear_finished_action_results(
         &mut self,
         conversation_id: AIConversationId,

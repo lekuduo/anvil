@@ -21,5 +21,6 @@ uuid.workspace = true
 warp_multi_agent_api.workspace = true
 
 anyhow.workspace = true
+shell-words.workspace = true
 clap.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }

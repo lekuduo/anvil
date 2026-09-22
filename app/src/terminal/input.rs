@@ -1714,11 +1714,13 @@ pub struct Input {
     active_block_metadata: Option<BlockMetadata>,
     /// The [`EntityId`] of the terminal view that this input view is inside.
     terminal_view_id: EntityId,
-    /// The agent session started by `/acp`, if one is running.
+    /// Agent sessions started by `/acp`, keyed by the conversation each one
+    /// renders into.
     ///
-    /// Held here so prompts typed into this input reach the agent, and so the
-    /// session ends when the input goes away.
-    acp_session: Option<ModelHandle<crate::ai::acp_session::AcpSessionModel>>,
+    /// Keyed rather than single because several agents can run at once, and a
+    /// conversation whose session was replaced would still be on screen with
+    /// nothing behind it — visible, but unable to answer.
+    acp_sessions: HashMap<AIConversationId, ModelHandle<crate::ai::acp_session::AcpSessionModel>>,
     view_id: EntityId,
     input_render_state_model_handle: ModelHandle<InputRenderStateModel>,
     workflows_state: WorkflowsState,
@@ -4173,7 +4175,7 @@ impl Input {
             last_user_block_completed: None,
             hoverable_handle: Default::default(),
             terminal_view_id,
-            acp_session: None,
+            acp_sessions: HashMap::new(),
             #[cfg(feature = "local_fs")]
             conn: None,
             predict_am_queries_future_handle: None,
@@ -14055,6 +14057,11 @@ impl Input {
             // During cloud-mode setup, non-queued submissions (e.g. third-party harness runs that
             // don't queue) are dropped rather than sent as live prompts the sharer can't accept.
             return;
+        } else if self.submit_to_acp_session(ctx) {
+            // A local agent answers regardless of Warp's own AI settings or
+            // the detected input mode: the user started it explicitly, so
+            // everything typed afterwards is addressed to it rather than to
+            // the shell.
         } else if FeatureFlag::AgentMode.is_enabled()
             && AISettings::as_ref(ctx).is_any_ai_enabled(ctx)
             && (self.ai_input_model.as_ref(ctx).is_ai_input_enabled()
@@ -14887,13 +14894,6 @@ impl Input {
         zero_state_prompt_suggestion_type: Option<ZeroStatePromptSuggestionType>,
         ctx: &mut ViewContext<Self>,
     ) {
-        // A running local agent takes the prompt instead of Warp's own. The
-        // two cannot both answer, and the one the user started explicitly is
-        // the one they meant.
-        if self.submit_to_acp_session(ctx) {
-            return;
-        }
-
         self.editor.update(ctx, |editor, ctx| {
             editor.abort_attached_images_future_handle(ctx);
         });
@@ -15037,7 +15037,23 @@ impl Input {
     /// Returns whether the prompt was handled, which tells the caller to stop
     /// rather than also sending it to Warp's own agent.
     fn submit_to_acp_session(&mut self, ctx: &mut ViewContext<Self>) -> bool {
-        let Some(session) = self.acp_session.clone() else {
+        // Only the agent view addresses an agent. In terminal mode the input
+        // is a shell command, and a running agent must not swallow it — that
+        // would leave the terminal unable to run anything.
+        if !self.agent_view_controller.as_ref(ctx).is_active() {
+            return false;
+        }
+
+        // The prompt belongs to whichever conversation is on screen, so a
+        // second agent does not steal input meant for the first.
+        let Some(conversation_id) = self
+            .ai_context_model
+            .as_ref(ctx)
+            .selected_conversation_id(ctx)
+        else {
+            return false;
+        };
+        let Some(session) = self.acp_sessions.get(&conversation_id).cloned() else {
             return false;
         };
 
@@ -15048,9 +15064,13 @@ impl Input {
             return false;
         }
 
-        session.update(ctx, |session, _ctx| session.prompt(prompt));
+        session.update(ctx, |session, ctx| session.prompt(prompt, ctx));
 
-        // Clears the input, the same way a query to Warp's own agent does.
+        // The question is now in the conversation, so leaving it in the input
+        // would invite sending it twice.
+        self.editor.update(ctx, |editor, ctx| {
+            editor.clear_buffer(ctx);
+        });
         ctx.emit(Event::ExecuteAIQuery);
         true
     }

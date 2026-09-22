@@ -27,6 +27,7 @@ dependencies = [
  "clap",
  "prost-types",
  "serde_json",
+ "shell-words",
  "tokio",
  "uuid",
  "warp_multi_agent_api",

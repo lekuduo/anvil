@@ -39,6 +39,7 @@ fn main() -> anyhow::Result<()> {
     eprintln!("▸ starting {}", cli.command);
     let (session, mut events) = Session::start(
         &cli.command,
+        &[],
         std::env::current_dir()?,
         TaskId("session-task".to_owned()),
     )?;

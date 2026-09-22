@@ -485,39 +485,91 @@ impl Input {
         // Handle the slash command action based on its kind
         match command.kind {
             SlashCommandKind::AcpAgent => {
-                let Some(argument) = argument.map(String::as_str).filter(|a| !a.is_empty()) else {
+                // Selecting from the menu passes the whole input, which still
+                // carries the command name when the user typed it out.
+                let argument = argument
+                    .map(|argument| argument.trim().trim_start_matches(command.name).trim())
+                    .filter(|argument| !argument.is_empty())
+                    // Naming a harness beats refusing to start without one,
+                    // and Claude Code is the one most likely to be installed.
+                    .unwrap_or("claude");
+
+                // A harness name is resolved to the adapter that makes it
+                // speak ACP. Anything else is taken as the command to run, so
+                // an agent Warp has no name for can still be started.
+                let launch =
+                    <Harness as clap::ValueEnum>::from_str(argument, /*ignore_case*/ true)
+                        .ok()
+                        .and_then(crate::ai::acp_session::acp_launch_for)
+                        .unwrap_or_else(|| crate::ai::acp_session::AcpLaunch {
+                            command: argument.to_owned(),
+                            env: Vec::new(),
+                            title: argument.to_owned(),
+                        });
+
+                let agent_command = launch.command.clone();
+                log::info!(
+                    "starting an ACP agent: {agent_command} env={:?}",
+                    launch.env
+                );
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+                let terminal_surface_id = self.terminal_view_id;
+                // The conversation comes first so the agent renders into a
+                // task that exists; actions naming an unknown task are dropped.
+                let Some((conversation_id, task_id, warp_task_id)) =
+                    crate::ai::acp_session::open_conversation(terminal_surface_id, ctx)
+                else {
                     show_error_toast(
-                        format!(
-                            "{} needs a harness name, such as claude or codex",
-                            command.name
-                        ),
+                        "Could not open a conversation for the agent".to_owned(),
                         ctx,
                     );
                     return true;
                 };
 
-                // A harness name is resolved to the adapter that makes it
-                // speak ACP. Anything else is taken as the command to run, so
-                // an agent Warp has no name for can still be started.
-                let agent_command =
-                    <Harness as clap::ValueEnum>::from_str(argument, /*ignore_case*/ true)
-                        .ok()
-                        .and_then(crate::ai::acp_session::acp_command_for)
-                        .unwrap_or_else(|| argument.to_owned());
+                let stream_id = crate::ai::blocklist::ResponseStreamId::for_acp_session();
+                // Warp ties agent output to an exchange, which a request
+                // creates. The agent is that request here, so one is opened
+                // with no inputs — the same way a shared session does when
+                // replaying output it did not ask for.
+                self.ai_controller.update(ctx, |controller, ctx| {
+                    controller.open_acp_exchange(
+                        conversation_id,
+                        warp_task_id.clone(),
+                        stream_id.clone(),
+                        None,
+                        ctx,
+                    );
+                });
+                let controller = self.ai_controller.clone();
 
-                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
-                match crate::ai::acp_session::AcpSessionModel::spawn_agent(&agent_command, cwd) {
+                match crate::ai::acp_session::AcpSessionModel::spawn_agent(&launch, task_id, cwd) {
                     Ok(pending) => {
-                        let terminal_surface_id = self.terminal_view_id;
-                        self.acp_session = Some(ctx.add_model(|ctx| {
+                        let session = ctx.add_model(|ctx| {
                             crate::ai::acp_session::AcpSessionModel::new(
                                 pending,
+                                conversation_id,
+                                stream_id,
+                                warp_task_id,
+                                controller,
                                 terminal_surface_id,
                                 ctx,
                             )
-                        }));
+                        });
+                        // Each agent keeps its own conversation, so starting
+                        // one does not silence another already running.
+                        self.acp_sessions.insert(conversation_id, session);
+
+                        // The conversation is created behind the terminal, so
+                        // without this the agent would be running and invisible
+                        // and typing would still reach the shell.
+                        ctx.emit(Event::EnterAgentView {
+                            initial_prompt: None,
+                            conversation_id: Some(conversation_id),
+                            origin: AgentViewEntryOrigin::SlashCommand { trigger },
+                        });
                     }
                     Err(error) => {
+                        log::warn!("could not start the ACP agent {agent_command}: {error}");
                         show_error_toast(format!("Could not start {agent_command}: {error}"), ctx)
                     }
                 }

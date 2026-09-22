@@ -10,7 +10,6 @@
 //! turns protocol updates into [`ClientAction`]s, so the UI thread only has to
 //! apply them — it never sees an ACP type or blocks on the agent.
 
-use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::ProtocolVersion;
@@ -18,7 +17,7 @@ use agent_client_protocol::schema::v1::{
     ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest, RequestPermissionRequest,
     SessionNotification, TextContent,
 };
-use agent_client_protocol::{AcpAgent, Agent, ConnectionTo};
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, ConnectionTo};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use warp_multi_agent_api::ClientAction;
 
@@ -78,15 +77,30 @@ pub struct Session {
 impl Session {
     /// Starts `command` as an agent and connects to it.
     ///
+    /// `env` is applied to the agent process. Adapters use it to locate the
+    /// agent they drive, which matters because an adapter fetched by npm puts
+    /// its own bundled copy first on `PATH`.
+    ///
     /// Returns the session and the channel its events arrive on. The agent is
     /// spawned on the session's own runtime, so this does not block beyond
     /// creating that runtime.
     pub fn start(
         command: &str,
+        env: &[(String, String)],
         cwd: std::path::PathBuf,
         task_id: TaskId,
     ) -> anyhow::Result<(Self, UnboundedReceiver<SessionEvent>)> {
-        let agent = AcpAgent::from_str(command)?;
+        // The command arrives as a shell-style string, so it is split the way
+        // a shell would before becoming a launch configuration. Building the
+        // configuration by hand is what allows the environment to be attached.
+        let mut parts = shell_words::split(command.trim())?.into_iter();
+        let program = parts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("no agent command was given"))?;
+        let config = AcpAgentConfig::new(program)
+            .args(parts)
+            .envs(env.iter().cloned());
+        let agent = AcpAgent::new(config);
         // One worker is enough: the session is a single JSON-RPC conversation
         // over a pipe, not a workload that parallelises.
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -206,12 +220,6 @@ async fn run_session(
                     // resolved, so there is nothing to apply it to.
                     continue;
                 };
-
-                // Show the question before the answer starts arriving.
-                let asked = lock(&translator).user_prompt(&prompt);
-                if !asked.is_empty() {
-                    let _ = turn_events.send(SessionEvent::Actions(asked));
-                }
 
                 connection
                     .send_request(PromptRequest::new(

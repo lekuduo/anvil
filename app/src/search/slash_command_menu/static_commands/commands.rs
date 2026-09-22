@@ -46,10 +46,14 @@ pub static ACP_AGENT: LazyLock<StaticCommand> = LazyLock::new(|| StaticCommand {
     // reason a local conversation is: there is no local process to talk to.
     availability: Availability::NOT_CLOUD_AGENT,
     auto_enter_ai_mode: false,
-    // The argument names the agent to start, so selecting the command inserts
-    // it into the input rather than running it — there is no agent to talk to
-    // without one.
-    argument: Some(Argument::required().with_hint_text("agent command")),
+    // Selecting the command runs it with whatever is in the input, the same
+    // way /agent does, so starting an agent does not require remembering a
+    // three-key chord. The argument names which harness to start.
+    argument: Some(
+        Argument::optional()
+            .with_hint_text("claude, codex, gemini, opencode")
+            .with_execute_on_selection(),
+    ),
 });
 
 pub const ADD_MCP: StaticCommand = StaticCommand {

@@ -27,7 +27,7 @@ use agent_client_protocol::schema::v1::{
 };
 use warp_multi_agent_api::call_mcp_tool_result::success;
 use warp_multi_agent_api::client_action::{
-    AddMessagesToTask, AppendToMessageContent, UpdateTaskMessage,
+    AddMessagesToTask, AppendToMessageContent, CreateTask, UpdateTaskMessage,
 };
 use warp_multi_agent_api::message::tool_call::CallMcpTool;
 use warp_multi_agent_api::message::tool_call_result;
@@ -36,7 +36,7 @@ use warp_multi_agent_api::message::{
     ToolCallResult as WarpToolCallResult, UserQuery, tool_call,
 };
 use warp_multi_agent_api::{
-    AskUserQuestion, CallMcpToolResult, ClientAction, Message, ask_user_question,
+    AskUserQuestion, CallMcpToolResult, ClientAction, Message, Task, ask_user_question,
     call_mcp_tool_result, client_action,
 };
 
@@ -48,6 +48,50 @@ pub mod session;
 
 mod describe;
 pub use describe::describe_action;
+
+/// Builds the action that makes a conversation's task ready for output.
+///
+/// A conversation starts with an optimistically created root task, which Warp
+/// upgrades when its server confirms the task exists. Messages cannot be added
+/// until that happens. An ACP agent has no server behind it, so the session
+/// confirms the task itself — the agent is the authority on its own output.
+pub fn create_task(task_id: &TaskId, description: &str) -> ClientAction {
+    ClientAction {
+        action: Some(client_action::Action::CreateTask(CreateTask {
+            task: Some(Task {
+                id: task_id.0.clone(),
+                description: description.to_owned(),
+                ..Default::default()
+            }),
+        })),
+    }
+}
+
+/// Builds a message that tells the user something about the session itself.
+///
+/// An agent says nothing until it is asked something, so a conversation opened
+/// for one would otherwise be blank — indistinguishable from nothing having
+/// happened. This renders as agent output because it belongs to the agent's
+/// side of the conversation, even though the agent did not write it.
+pub fn status_message(task_id: &TaskId, text: &str) -> Vec<ClientAction> {
+    let message = Message {
+        id: uuid::Uuid::new_v4().to_string(),
+        task_id: task_id.0.clone(),
+        message: Some(MessageKind::AgentOutput(AgentOutput {
+            text: text.to_owned(),
+        })),
+        ..Default::default()
+    };
+
+    vec![ClientAction {
+        action: Some(client_action::Action::AddMessagesToTask(
+            AddMessagesToTask {
+                task_id: task_id.0.clone(),
+                messages: vec![message],
+            },
+        )),
+    }]
+}
 
 /// Identifies the Warp task that translated messages are appended to.
 ///
