@@ -56,6 +56,9 @@ pub enum SlashCommandKind {
     /// Starts a conversation driven by a local agent speaking the Agent Client
     /// Protocol, rather than by Warp's own server-side agent.
     AcpAgent,
+    /// Continues the current conversation with a different local agent, which
+    /// reads what came before as a transcript.
+    AcpFork,
     AddMcp,
     ApiKeys,
     ConnectGrok,

@@ -56,6 +56,24 @@ pub static ACP_AGENT: LazyLock<StaticCommand> = LazyLock::new(|| StaticCommand {
     ),
 });
 
+pub static ACP_FORK: LazyLock<StaticCommand> = LazyLock::new(|| StaticCommand {
+    name: "/acp-fork",
+    description: "Continue this conversation with a different local agent",
+    kind: SlashCommandKind::AcpFork,
+    supported_surfaces: SlashCommandSurfaces::GuiAndTui {
+        icon_path: "bundled/svg/warp-3.svg",
+    },
+    // Needs a conversation to continue from, and a local process to continue
+    // it with.
+    availability: Availability::NOT_CLOUD_AGENT.union(Availability::ACTIVE_CONVERSATION),
+    auto_enter_ai_mode: false,
+    argument: Some(
+        Argument::optional()
+            .with_hint_text("claude, codex, gemini, opencode")
+            .with_execute_on_selection(),
+    ),
+});
+
 pub const ADD_MCP: StaticCommand = StaticCommand {
     name: "/add-mcp",
     description: "Add a new MCP server via the MCP settings page",
@@ -995,6 +1013,7 @@ fn all_commands(settings_mode: settings::SettingsMode) -> Vec<StaticCommand> {
 fn all_commands_for_all_surfaces() -> Vec<StaticCommand> {
     let mut commands = vec![
         ACP_AGENT.clone(),
+        ACP_FORK.clone(),
         ADD_MCP,
         ADD_PROMPT.clone(),
         ADD_RULE,

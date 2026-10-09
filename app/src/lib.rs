@@ -1322,6 +1322,10 @@ fn run_internal(mut launch_mode: LaunchMode) -> Result<()> {
         #[cfg(feature = "local_tty")]
         ctx.add_singleton_model(move |_ctx| pty_spawner);
 
+        // Agent sessions are reachable from any pane, since a conversation can
+        // be forked into one pane while its agent was started in another.
+        ctx.add_singleton_model(|_ctx| crate::ai::acp_sessions::AcpSessions::new());
+
         // Register user preferences.  This must be done before initializing
         // feature flags or experiments, both of which check user preferences for
         // overrides.

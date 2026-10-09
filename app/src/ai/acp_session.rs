@@ -10,6 +10,8 @@
 //! one and Warp's models are not `Send`. Everything crossing back is already
 //! translated, so nothing here touches an ACP type.
 
+use std::collections::VecDeque;
+
 use acp_bridge::TaskId;
 use acp_bridge::session::{Session, SessionCommand, SessionEvent};
 use ai::skills::SkillPathOrigin;
@@ -33,8 +35,10 @@ mod tests;
 struct AcpAdapter {
     /// Executable to look for on `PATH`.
     binary: &'static str,
-    /// npm package to fall back to when the binary is not installed.
+    /// npm package this adapter is published as.
     package: &'static str,
+    /// Where the bundled copy lives, relative to the adapter directory.
+    bundled: &'static str,
     /// The agent CLI the adapter drives, if it drives a separate one.
     agent: Option<AdaptedAgent>,
 }
@@ -55,6 +59,9 @@ pub(crate) struct AcpLaunch {
     pub(crate) env: Vec<(String, String)>,
     /// What to call this agent in the conversation.
     pub(crate) title: String,
+    /// Which harness this starts. Recorded with the session so a later run
+    /// asks the same agent: a session id belongs to the agent that issued it.
+    pub(crate) harness: Harness,
 }
 
 /// The adapter that makes `harness` speak ACP, if one exists.
@@ -66,6 +73,7 @@ fn acp_adapter_for(harness: Harness) -> Option<AcpAdapter> {
         Harness::Claude => Some(AcpAdapter {
             binary: "claude-agent-acp",
             package: "@agentclientprotocol/claude-agent-acp",
+            bundled: "@agentclientprotocol/claude-agent-acp/dist/index.js",
             agent: Some(AdaptedAgent {
                 binary: "claude",
                 path_var: "CLAUDE_CODE_EXECUTABLE",
@@ -74,6 +82,7 @@ fn acp_adapter_for(harness: Harness) -> Option<AcpAdapter> {
         Harness::Codex => Some(AcpAdapter {
             binary: "codex-acp",
             package: "@agentclientprotocol/codex-acp",
+            bundled: "@agentclientprotocol/codex-acp/dist/index.js",
             agent: Some(AdaptedAgent {
                 binary: "codex",
                 path_var: "CODEX_PATH",
@@ -84,11 +93,14 @@ fn acp_adapter_for(harness: Harness) -> Option<AcpAdapter> {
         Harness::Gemini => Some(AcpAdapter {
             binary: "gemini",
             package: "@google/gemini-cli",
+            // Ships no bundled copy; it speaks the protocol itself.
+            bundled: "",
             agent: None,
         }),
         Harness::OpenCode => Some(AcpAdapter {
             binary: "opencode",
             package: "opencode-ai",
+            bundled: "",
             agent: None,
         }),
         Harness::Oz | Harness::Unknown => None,
@@ -122,11 +134,26 @@ pub(crate) fn acp_launch_for(harness: Harness) -> Option<AcpLaunch> {
     };
 
     let title = harness_title(harness);
+
+    // The bundled adapter comes first: fetching one on demand makes the
+    // feature depend on the user's npm registry reaching the package, which
+    // is a network away from working and fails with an error about a
+    // dependency version rather than about the agent.
+    if let Some(path) = bundled_adapter_path(adapter.bundled) {
+        return Some(AcpLaunch {
+            command: format!("node {path}"),
+            env,
+            title,
+            harness,
+        });
+    }
+
     if let Some(path) = resolve_local_executable(adapter.binary) {
         return Some(AcpLaunch {
             command: path,
             env,
             title,
+            harness,
         });
     }
 
@@ -139,6 +166,7 @@ pub(crate) fn acp_launch_for(harness: Harness) -> Option<AcpLaunch> {
         command: format!("npx --yes {omit_bundled_agent}{}", adapter.package),
         env,
         title,
+        harness,
     })
 }
 
@@ -152,6 +180,57 @@ fn harness_title(harness: Harness) -> String {
         Harness::Oz | Harness::Unknown => "Agent",
     }
     .to_owned()
+}
+
+/// The name a harness is selected by, as it is written in a record.
+///
+/// This is the name the command line accepts rather than the title shown in
+/// the conversation, so a record written here reads the same as what a user
+/// would type and survives a change to how the agent is presented.
+fn harness_name(harness: Harness) -> String {
+    <Harness as clap::ValueEnum>::to_possible_value(&harness)
+        .map(|value| value.get_name().to_owned())
+        .unwrap_or_default()
+}
+
+/// The harness a record names, if it is one this build can still start.
+pub(crate) fn harness_from_name(name: &str) -> Option<Harness> {
+    <Harness as clap::ValueEnum>::from_str(name, /*ignore_case*/ true).ok()
+}
+
+/// Locates an adapter shipped with the application.
+///
+/// Returns nothing for a harness that speaks the protocol itself, and for a
+/// build where the adapters were not vendored.
+fn bundled_adapter_path(relative: &str) -> Option<String> {
+    if relative.is_empty() {
+        return None;
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        // Development builds run from the repository, where the adapters sit
+        // beside the source rather than inside an app bundle.
+        let root = std::env::current_exe().ok()?;
+        let candidates = [
+            root.parent()?.join("vendor/acp-adapters/node_modules"),
+            root.parent()?
+                .parent()?
+                .join("vendor/acp-adapters/node_modules"),
+            root.parent()?
+                .parent()?
+                .parent()?
+                .join("vendor/acp-adapters/node_modules"),
+        ];
+        candidates
+            .iter()
+            .map(|base| base.join(relative))
+            .find(|path| path.exists())
+            .map(|path| path.display().to_string())
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        None
+    }
 }
 
 /// Finds `command` on `PATH`, on platforms that have one.
@@ -211,6 +290,14 @@ pub(crate) struct PendingSession {
     events: UnboundedReceiver<SessionEvent>,
     /// The message shown as soon as the conversation opens.
     greeting: Vec<warp_multi_agent_api::ClientAction>,
+    /// Whether the conversation already has an exchange open for the greeting.
+    /// A conversation opened for this agent has one; a forked conversation
+    /// does not, and opens its first one when it is first prompted.
+    exchange_open: bool,
+    /// Which harness this is, and where it was started. Recorded once the
+    /// agent names its session, so a later run can continue the same one.
+    harness: Harness,
+    cwd: std::path::PathBuf,
 }
 
 /// One agent session, bound to the conversation it renders into.
@@ -233,6 +320,13 @@ pub(crate) struct AcpSessionModel {
     /// The dialog currently waiting on the user, if any. Kept so an answer
     /// can be routed back to the request that raised it.
     pending_permission: Option<String>,
+    /// Whether an exchange is open for a turn that has not reported its end.
+    turn_open: bool,
+    /// Questions asked while a turn was running, sent as turns end.
+    queued_prompts: VecDeque<String>,
+    /// Which harness is running and where, recorded once it names its session.
+    harness: Harness,
+    cwd: std::path::PathBuf,
 }
 
 impl AcpSessionModel {
@@ -245,19 +339,44 @@ impl AcpSessionModel {
     /// `task_id` names the task the agent's output is added to. It has to be a
     /// task the conversation already has, since actions naming an unknown one
     /// are rejected and the output disappears.
+    /// `needs_task` is false when the conversation already has a task to
+    /// write into, which is what a forked conversation inherits from its
+    /// source.
+    /// `resume` names a session this agent already has, from an earlier run of
+    /// Warp. The conversation it produced is restored from Warp's own storage,
+    /// so the agent continues that session rather than replaying it.
     pub(crate) fn spawn_agent(
         launch: &AcpLaunch,
         task_id: TaskId,
+        needs_task: bool,
         cwd: std::path::PathBuf,
+        resume: Option<String>,
     ) -> anyhow::Result<PendingSession> {
         // The description titles the conversation, so it names the agent
         // rather than the mechanism that started it.
-        let greeting = vec![acp_bridge::create_task(&task_id, &launch.title)];
-        let (session, events) = Session::start(&launch.command, &launch.env, cwd, task_id)?;
+        // A copy already carries the task its source had; creating one again
+        // renumbers it out from under the copy, leaving output nowhere to go.
+        let greeting = if needs_task {
+            vec![acp_bridge::create_task(&task_id, &launch.title)]
+        } else {
+            Vec::new()
+        };
+        let (session, events) = Session::start(
+            &launch.command,
+            &launch.env,
+            cwd.clone(),
+            task_id,
+            resume,
+        )?;
         Ok(PendingSession {
             session,
             events,
             greeting,
+            // The callers that ask for a task are the ones that opened a
+            // conversation for this agent, and they open its exchange too.
+            exchange_open: needs_task,
+            harness: launch.harness,
+            cwd,
         })
     }
 
@@ -284,6 +403,10 @@ impl AcpSessionModel {
             task_id,
             events: Some(pending.events),
             pending_permission: None,
+            turn_open: pending.exchange_open,
+            queued_prompts: VecDeque::new(),
+            harness: pending.harness,
+            cwd: pending.cwd,
         };
 
         // An agent says nothing until it is asked something, so a conversation
@@ -301,10 +424,33 @@ impl AcpSessionModel {
     /// renders it before the agent starts answering, so a reader sees the
     /// question above the reply rather than a reply to nothing.
     pub(crate) fn prompt(&mut self, text: String, ctx: &mut ModelContext<Self>) {
+        // An agent answers one question at a time. Opening a second exchange
+        // now would leave the running turn's output with nowhere to go, and
+        // the end of that turn would close the exchange this question was
+        // waiting to be answered in.
+        if self.turn_open {
+            self.queued_prompts.push_back(text);
+            return;
+        }
+        self.start_turn(text, ctx);
+    }
+
+    /// Opens an exchange for `text` and sends it to the agent.
+    fn start_turn(&mut self, text: String, ctx: &mut ModelContext<Self>) {
+        log::info!("acp prompt: {text:?}");
         self.open_turn(Some(text.clone()), ctx);
         if let Err(error) = self.session.send(SessionCommand::Prompt(text)) {
             log::warn!("could not send a prompt to the agent session: {error}");
         }
+    }
+
+    /// Starts the next queued question, if the user asked one while the agent
+    /// was busy.
+    fn start_next_queued_turn(&mut self, ctx: &mut ModelContext<Self>) {
+        let Some(text) = self.queued_prompts.pop_front() else {
+            return;
+        };
+        self.start_turn(text, ctx);
     }
 
     /// Starts an exchange for the turn that is about to run.
@@ -313,15 +459,47 @@ impl AcpSessionModel {
         // to the exchange the previous turn already closed.
         self.stream_id = ResponseStreamId::for_acp_session();
         let conversation_id = self.conversation_id;
-        let task_id = self.task_id.clone();
+        // Read the task now for the same reason output does: a conversation
+        // restored into a pane renumbers the task this session started with.
+        let Some(task_id) = BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&conversation_id)
+            .map(|conversation| conversation.get_root_task_id().clone())
+        else {
+            log::warn!("no conversation to open a turn in for {conversation_id:?}");
+            return;
+        };
         let stream_id = self.stream_id.clone();
         self.controller.update(ctx, |controller, ctx| {
-            controller.open_acp_exchange(conversation_id, task_id, stream_id, prompt, ctx);
+            controller.open_acp_exchange(
+                conversation_id,
+                task_id.clone(),
+                stream_id,
+                prompt.clone(),
+                ctx,
+            );
         });
+        self.turn_open = true;
+
+        // The exchange shows the question but does not keep it: only a task's
+        // messages are written to disk, and a conversation whose root task
+        // holds no question is dropped on the next launch for having no
+        // initial query. Recording it after the exchange is open puts it in
+        // the turn it belongs to.
+        if let Some(prompt) = prompt {
+            let actions = acp_bridge::user_query(&TaskId(task_id.to_string()), &prompt);
+            self.apply_actions(actions, ctx);
+        }
     }
 
     /// Ends the current exchange so the conversation can accept input again.
     fn close_turn(&mut self, ctx: &mut ModelContext<Self>) {
+        // Closing an exchange that was never opened is reported as a missing
+        // request, which is noise rather than a problem: a session attached to
+        // a conversation that already has its messages has no turn to end.
+        if !self.turn_open {
+            return;
+        }
+        self.turn_open = false;
         let conversation_id = self.conversation_id;
         let stream_id = self.stream_id.clone();
         self.controller.update(ctx, |controller, ctx| {
@@ -348,6 +526,22 @@ impl AcpSessionModel {
     /// The conversation this session renders into.
     pub(crate) fn conversation_id(&self) -> AIConversationId {
         self.conversation_id
+    }
+
+    /// Records the session so a later run of Warp can continue it.
+    ///
+    /// Warp restores the conversation from its own storage on the next launch,
+    /// but the agent that produced it is gone by then. Without this the
+    /// conversation would come back readable and dead.
+    fn remember_session(&self, session_id: String) {
+        crate::ai::acp_session_store::remember(
+            self.conversation_id,
+            crate::ai::acp_session_store::AcpSessionRecord {
+                harness: harness_name(self.harness),
+                session_id,
+                cwd: self.cwd.clone(),
+            },
+        );
     }
 
     /// Waits for the next session event, then applies it and waits again.
@@ -385,21 +579,39 @@ impl AcpSessionModel {
     /// Applies one session event to the conversation.
     fn apply(&mut self, event: SessionEvent, ctx: &mut ModelContext<Self>) {
         match event {
-            SessionEvent::Actions(actions) => self.apply_actions(actions, ctx),
+            // Output arrives a few characters at a time, so logging each one
+            // at a level that is on by default buries everything else.
+            SessionEvent::Actions(actions) => {
+                log::trace!("acp session actions: {actions:?}");
+                self.apply_actions(actions, ctx)
+            }
             SessionEvent::PermissionRequested {
                 question_id,
                 actions,
             } => {
+                log::info!("acp session asked for permission: {question_id}");
                 // Render the dialog first so the user can see what they are
                 // being asked before the answer is expected.
                 self.apply_actions(actions, ctx);
                 self.pending_permission = Some(question_id);
             }
-            SessionEvent::TurnEnded => self.close_turn(ctx),
+            SessionEvent::Started { session_id } => {
+                log::info!("acp session started: {session_id}");
+                self.remember_session(session_id);
+            }
+            SessionEvent::TurnEnded => {
+                log::info!("acp session turn ended");
+                self.close_turn(ctx);
+                self.start_next_queued_turn(ctx);
+            }
             SessionEvent::Closed { error } => {
                 if let Some(error) = error {
                     log::warn!("the agent session ended in failure: {error}");
                 }
+                // Nothing will answer what is still waiting, and the exchange
+                // the last turn opened would otherwise keep the input blocked.
+                self.queued_prompts.clear();
+                self.close_turn(ctx);
                 self.events = None;
             }
         }
@@ -414,6 +626,22 @@ impl AcpSessionModel {
         let conversation_id = self.conversation_id;
         let stream_id = self.stream_id.clone();
         let terminal_surface_id = self.terminal_surface_id;
+
+        // A conversation renumbers its tasks as it is restored into a pane, so
+        // the task this session started with may no longer be the one it has.
+        // Asking now, rather than remembering, keeps output going where the
+        // conversation currently expects it.
+        let Some(task_id) = BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&conversation_id)
+            .map(|conversation| TaskId(conversation.get_root_task_id().to_string()))
+        else {
+            log::warn!("no conversation to render {conversation_id:?} into");
+            return;
+        };
+        let mut actions = actions;
+        for action in &mut actions {
+            acp_bridge::retarget_action(action, &task_id);
+        }
 
         let result = BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
             history.apply_client_actions(

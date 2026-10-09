@@ -13900,6 +13900,7 @@ impl Workspace {
         &mut self,
         conversation_id: AIConversationId,
         fork_from_exchange: Option<ForkFromExchange>,
+        acp_fork_harness: Harness,
         summarize_after_fork: bool,
         summarization_prompt: Option<String>,
         initial_prompt: Option<String>,
@@ -13989,6 +13990,7 @@ impl Workspace {
                             source_conversation,
                             conversation_id,
                             fork_from_exchange,
+                            acp_fork_harness,
                             summarize_after_fork,
                             summarization_prompt,
                             initial_prompt,
@@ -14007,6 +14009,7 @@ impl Workspace {
                     source_conversation,
                     conversation_id,
                     fork_from_exchange,
+                    acp_fork_harness,
                     summarize_after_fork,
                     summarization_prompt,
                     initial_prompt,
@@ -14031,6 +14034,7 @@ impl Workspace {
         source_conversation: Box<AIConversation>,
         conversation_id: AIConversationId,
         fork_from_exchange: Option<ForkFromExchange>,
+        acp_fork_harness: Harness,
         summarize_after_fork: bool,
         summarization_prompt: Option<String>,
         initial_prompt: Option<String>,
@@ -14043,6 +14047,16 @@ impl Workspace {
         ctx: &mut ViewContext<Self>,
     ) {
         let history_model = BlocklistAIHistoryModel::handle(ctx);
+        // Read the transcript before forking: afterwards the copy is what is
+        // on screen, and the agent that produced it belongs to the source.
+        let acp_transcript = history_model
+            .as_ref(ctx)
+            .conversation(&conversation_id)
+            .map(|conversation| conversation.export_to_markdown(None));
+        log::info!(
+            "fork: source={conversation_id:?} transcript={:?} chars, destination={destination:?}",
+            acp_transcript.as_ref().map(|t| t.len())
+        );
         let fork_result = history_model.update(ctx, |history_model, ctx| {
             if let Some(fork_from) = fork_from_exchange {
                 history_model.fork_conversation_at_exchange(
@@ -14194,6 +14208,13 @@ impl Workspace {
         // Handle sending summarize and/or initial prompt to the forked conversation
         let forked_conversation_id = forked_conversation.id();
         let tab_pane_group_handle = active_pane_group.clone();
+        log::info!(
+            "fork: created pane {created_pane_id:?}; focused view right after split is {:?}",
+            tab_pane_group_handle
+                .as_ref(ctx)
+                .focused_session_view(ctx)
+                .map(|view| view.id())
+        );
         if let Some(terminal_view) = tab_pane_group_handle.as_ref(ctx).focused_session_view(ctx) {
             // Copy model selection and execution profile from source to new terminal view
             if let Some(source_id) = source_terminal_view_id {
@@ -14216,6 +14237,18 @@ impl Workspace {
             pane_id: created_pane_id,
         };
         self.focus_pane(locator, ctx);
+
+        // The copy has the messages but not the process that produced them, so
+        // a new agent reads them as a record and carries the conversation on.
+        if let Some(transcript) = acp_transcript.clone() {
+            self.continue_fork_with_acp_agent(
+                conversation_id,
+                forked_conversation_id,
+                acp_fork_harness,
+                transcript,
+                ctx,
+            );
+        }
 
         Self::show_fork_toast(conversation_id, window_id, ctx);
     }
@@ -14330,6 +14363,116 @@ impl Workspace {
             let toast = DismissibleToast::default(format!("Forked \"{title}\""));
             toast_stack.add_ephemeral_toast(toast, window_id, ctx);
         });
+    }
+
+    /// Continues a local agent's conversation with a different agent.
+    ///
+    /// The new agent reads what the previous one said as a transcript. No
+    /// agent can resume another's session, so this is what "continuing" can
+    /// mean between two of them.
+    /// Gives a forked conversation its own agent.
+    ///
+    /// The copy has what was said but not the process that said it, so it gets
+    /// a new agent that reads the previous one's output as a record. No agent
+    /// can resume another's session, which is what "continuing" means here.
+    fn continue_fork_with_acp_agent(
+        &mut self,
+        source_conversation_id: AIConversationId,
+        forked_conversation_id: AIConversationId,
+        harness: Harness,
+        transcript: String,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        // The source's agent may have been started in another pane, so this
+        // asks the application rather than whichever pane is focused.
+        if !crate::ai::acp_sessions::AcpSessions::as_ref(ctx).contains(&source_conversation_id) {
+            return;
+        }
+        let Some(launch) = crate::ai::acp_session::acp_launch_for(harness) else {
+            return;
+        };
+        let Some(task_id) = BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&forked_conversation_id)
+            .map(|conversation| conversation.get_root_task_id().clone())
+        else {
+            log::info!("fork: {forked_conversation_id:?} has no task to render into");
+            return;
+        };
+
+        // The copy is shown by the pane the fork opened, which is the one now
+        // focused, and that pane's input is where its prompts are typed.
+        let Some(terminal_view) = self.active_session_view(ctx) else {
+            return;
+        };
+        let input = terminal_view.as_ref(ctx).input().clone();
+        let window_id = ctx.window_id();
+
+        let started = input.update(ctx, |input, ctx| {
+            input.continue_conversation_with_acp_agent(
+                forked_conversation_id,
+                task_id,
+                &launch,
+                transcript,
+                ctx,
+            )
+        });
+
+        match started {
+            Ok(()) => log::info!(
+                "fork: {forked_conversation_id:?} continues with {}",
+                launch.title
+            ),
+            Err(error) => {
+                WorkspaceToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
+                    let toast = DismissibleToast::error(format!(
+                        "Could not start {} for the fork: {error}",
+                        launch.title
+                    ));
+                    toast_stack.add_ephemeral_toast(toast, window_id, ctx);
+                });
+            }
+        }
+    }
+
+    fn continue_acp_conversation_with_new_agent(
+        &mut self,
+        source_conversation_id: AIConversationId,
+        harness: Harness,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let window_id = ctx.window_id();
+        let Some(transcript) = BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&source_conversation_id)
+            .map(|conversation| conversation.export_to_markdown(None))
+        else {
+            return;
+        };
+        let Some(launch) = crate::ai::acp_session::acp_launch_for(harness) else {
+            return;
+        };
+        let Some(terminal_view) = self.active_session_view(ctx) else {
+            return;
+        };
+
+        let input = terminal_view.as_ref(ctx).input().clone();
+        let started = input.update(ctx, |input, ctx| {
+            input.start_acp_agent_with_transcript(&launch, transcript, ctx)
+        });
+
+        match started {
+            Ok(conversation_id) => {
+                log::info!("fork: {source_conversation_id:?} continues as {conversation_id:?}");
+            }
+            Err(error) => {
+                WorkspaceToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
+                    let toast = DismissibleToast::error(format!(
+                        "Could not start {} to continue: {error}",
+                        launch.title
+                    ));
+                    toast_stack.add_ephemeral_toast(toast, window_id, ctx);
+                });
+            }
+        }
     }
 
     fn summarize_active_ai_conversation(
@@ -25820,6 +25963,9 @@ impl TypedActionView for Workspace {
                 self.fork_ai_conversation(
                     *conversation_id,
                     *fork_from_exchange,
+                    // The action carries no harness yet, so a fork continues
+                    // with the one most likely to be installed.
+                    Harness::Claude,
                     *summarize_after_fork,
                     summarization_prompt.clone(),
                     initial_prompt.clone(),
@@ -25833,6 +25979,7 @@ impl TypedActionView for Workspace {
                 self.fork_ai_conversation(
                     *conversation_id,
                     None,
+                    Harness::Claude,
                     false,
                     None,
                     None,

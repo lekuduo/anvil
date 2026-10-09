@@ -1714,13 +1714,6 @@ pub struct Input {
     active_block_metadata: Option<BlockMetadata>,
     /// The [`EntityId`] of the terminal view that this input view is inside.
     terminal_view_id: EntityId,
-    /// Agent sessions started by `/acp`, keyed by the conversation each one
-    /// renders into.
-    ///
-    /// Keyed rather than single because several agents can run at once, and a
-    /// conversation whose session was replaced would still be on screen with
-    /// nothing behind it — visible, but unable to answer.
-    acp_sessions: HashMap<AIConversationId, ModelHandle<crate::ai::acp_session::AcpSessionModel>>,
     view_id: EntityId,
     input_render_state_model_handle: ModelHandle<InputRenderStateModel>,
     workflows_state: WorkflowsState,
@@ -4175,7 +4168,6 @@ impl Input {
             last_user_block_completed: None,
             hoverable_handle: Default::default(),
             terminal_view_id,
-            acp_sessions: HashMap::new(),
             #[cfg(feature = "local_fs")]
             conn: None,
             predict_am_queries_future_handle: None,
@@ -15036,6 +15028,148 @@ impl Input {
     ///
     /// Returns whether the prompt was handled, which tells the caller to stop
     /// rather than also sending it to Warp's own agent.
+    /// Opens a conversation with a local agent that has read `transcript`.
+    ///
+    /// This is the same path `/acp` takes, which is why it is used for forking
+    /// too: reusing Warp's own fork meant attaching an agent to a conversation
+    /// mid-copy, where the task tree is still being renumbered and the pane it
+    /// belongs to is still being decided.
+    pub(crate) fn start_acp_agent_with_transcript(
+        &mut self,
+        launch: &crate::ai::acp_session::AcpLaunch,
+        transcript: String,
+        ctx: &mut ViewContext<Self>,
+    ) -> anyhow::Result<AIConversationId> {
+        let terminal_surface_id = self.terminal_view_id;
+        let Some((conversation_id, task_id, warp_task_id)) =
+            crate::ai::acp_session::open_conversation(terminal_surface_id, ctx)
+        else {
+            anyhow::bail!("could not open a conversation for the agent");
+        };
+
+        let stream_id = crate::ai::blocklist::ResponseStreamId::for_acp_session();
+        self.ai_controller.update(ctx, |controller, ctx| {
+            controller.open_acp_exchange(
+                conversation_id,
+                warp_task_id.clone(),
+                stream_id.clone(),
+                None,
+                ctx,
+            );
+        });
+
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+        let pending = crate::ai::acp_session::AcpSessionModel::spawn_agent(
+            launch,
+            task_id,
+            /*needs_task*/ true,
+            cwd,
+            /*resume*/ None,
+        )?;
+        let controller = self.ai_controller.clone();
+        let session = ctx.add_model(|ctx| {
+            crate::ai::acp_session::AcpSessionModel::new(
+                pending,
+                conversation_id,
+                stream_id,
+                warp_task_id,
+                controller,
+                terminal_surface_id,
+                ctx,
+            )
+        });
+
+        // The transcript is framed as a record rather than as the agent's own
+        // memory, so it does not claim to have run commands another agent ran.
+        session.update(ctx, |session, ctx| {
+            session.prompt(
+                format!(
+                    "Here is a transcript of a conversation handled by a different agent. \
+                     Read it as background; you did not do any of it yourself.\n\n{transcript}\
+                     \n\nSummarise where things stand, then wait for my next question."
+                ),
+                ctx,
+            )
+        });
+
+        crate::ai::acp_sessions::AcpSessions::handle(ctx).update(ctx, |sessions, _ctx| {
+            sessions.insert(conversation_id, session);
+        });
+
+        // Without this the agent runs in a conversation nothing is showing,
+        // which looks exactly like nothing having happened.
+        ctx.emit(Event::EnterAgentView {
+            initial_prompt: None,
+            conversation_id: Some(conversation_id),
+            origin: AgentViewEntryOrigin::SlashCommand {
+                trigger: slash_commands::SlashCommandTrigger::input(),
+            },
+        });
+
+        Ok(conversation_id)
+    }
+
+    /// Attaches a local agent to `conversation_id` and gives it the transcript
+    /// of what came before.
+    ///
+    /// The transcript is framed as a record rather than as the agent's own
+    /// memory, so it does not claim to have run commands another agent ran.
+    pub(crate) fn continue_conversation_with_acp_agent(
+        &mut self,
+        conversation_id: AIConversationId,
+        task_id: crate::ai::agent::task::TaskId,
+        launch: &crate::ai::acp_session::AcpLaunch,
+        transcript: String,
+        ctx: &mut ViewContext<Self>,
+    ) -> anyhow::Result<()> {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+        let pending = crate::ai::acp_session::AcpSessionModel::spawn_agent(
+            launch,
+            acp_bridge::TaskId(task_id.to_string()),
+            // The copy inherited its source's task, so it has one already.
+            /*needs_task*/
+            false,
+            cwd,
+            // A fork starts its own session: the agent being asked here may
+            // not even be the one the source was held with.
+            /*resume*/ None,
+        )?;
+
+        let stream_id = crate::ai::blocklist::ResponseStreamId::for_acp_session();
+        let controller = self.ai_controller.clone();
+        let terminal_surface_id = self.terminal_view_id;
+        let session = ctx.add_model(|ctx| {
+            crate::ai::acp_session::AcpSessionModel::new(
+                pending,
+                conversation_id,
+                stream_id,
+                task_id,
+                controller,
+                terminal_surface_id,
+                ctx,
+            )
+        });
+
+        if !transcript.is_empty() {
+            session.update(ctx, |session, ctx| {
+                session.prompt(
+                    format!(
+                        "Here is a transcript of this conversation so far, handled by a \
+                         different agent. Read it as background; you did not do any of it \
+                         yourself.\n\n{transcript}\n\nSummarise where things stand, then \
+                         wait for my next question."
+                    ),
+                    ctx,
+                )
+            });
+        }
+
+        crate::ai::acp_sessions::AcpSessions::handle(ctx).update(ctx, |sessions, _ctx| {
+            sessions.insert(conversation_id, session);
+        });
+        Ok(())
+    }
+
     fn submit_to_acp_session(&mut self, ctx: &mut ViewContext<Self>) -> bool {
         // Only the agent view addresses an agent. In terminal mode the input
         // is a shell command, and a running agent must not swallow it — that
@@ -15053,8 +15187,20 @@ impl Input {
         else {
             return false;
         };
-        let Some(session) = self.acp_sessions.get(&conversation_id).cloned() else {
-            return false;
+        let session = match crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
+            .get(&conversation_id)
+            .cloned()
+        {
+            Some(session) => session,
+            // A conversation restored from an earlier run of Warp has its
+            // messages but not the agent that produced them. Reaching it is
+            // deferred until there is something to ask: starting an agent for
+            // every restored conversation would run a process per
+            // conversation, almost all of them never used.
+            None => match self.reattach_acp_session(conversation_id, ctx) {
+                Some(session) => session,
+                None => return false,
+            },
         };
 
         let prompt = self.editor.as_ref(ctx).buffer_text(ctx).trim().to_owned();
@@ -15073,6 +15219,68 @@ impl Input {
         });
         ctx.emit(Event::ExecuteAIQuery);
         true
+    }
+
+    /// Starts the agent a restored conversation was last held with, so it can
+    /// be carried on rather than only read.
+    ///
+    /// Returns nothing when the conversation was never held with an agent,
+    /// which is the ordinary case for one of Warp's own. A record that cannot
+    /// be acted on is dropped rather than retried: a session the agent no
+    /// longer has would fail the same way on every prompt.
+    fn reattach_acp_session(
+        &mut self,
+        conversation_id: AIConversationId,
+        ctx: &mut ViewContext<Self>,
+    ) -> Option<warpui::ModelHandle<crate::ai::acp_session::AcpSessionModel>> {
+        let record = crate::ai::acp_session_store::recall(&conversation_id)?;
+        let Some(harness) = crate::ai::acp_session::harness_from_name(&record.harness) else {
+            log::warn!("no harness named {} to continue with", record.harness);
+            crate::ai::acp_session_store::forget(&conversation_id);
+            return None;
+        };
+        let launch = crate::ai::acp_session::acp_launch_for(harness)?;
+
+        // The conversation carries its own task, restored with it, and the
+        // agent writes into that one rather than creating another.
+        let task_id = BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&conversation_id)
+            .map(|conversation| conversation.get_root_task_id().clone())?;
+
+        let pending = match crate::ai::acp_session::AcpSessionModel::spawn_agent(
+            &launch,
+            acp_bridge::TaskId(task_id.to_string()),
+            /*needs_task*/ false,
+            record.cwd.clone(),
+            Some(record.session_id.clone()),
+        ) {
+            Ok(pending) => pending,
+            Err(error) => {
+                log::warn!("could not continue {conversation_id:?} with {}: {error}", launch.title);
+                return None;
+            }
+        };
+
+        let stream_id = crate::ai::blocklist::ResponseStreamId::for_acp_session();
+        let controller = self.ai_controller.clone();
+        let terminal_surface_id = self.terminal_view_id;
+        let session = ctx.add_model(|ctx| {
+            crate::ai::acp_session::AcpSessionModel::new(
+                pending,
+                conversation_id,
+                stream_id,
+                task_id,
+                controller,
+                terminal_surface_id,
+                ctx,
+            )
+        });
+
+        crate::ai::acp_sessions::AcpSessions::handle(ctx).update(ctx, |sessions, _ctx| {
+            sessions.insert(conversation_id, session.clone());
+        });
+        log::info!("{conversation_id:?} continues with {}", launch.title);
+        Some(session)
     }
 
     /// Send the given query to the session sharer for them to execute on their machine.

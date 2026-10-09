@@ -505,6 +505,9 @@ impl Input {
                             command: argument.to_owned(),
                             env: Vec::new(),
                             title: argument.to_owned(),
+                            // A command typed by hand is not one of the
+                            // harnesses Warp knows how to start again.
+                            harness: Harness::Unknown,
                         });
 
                 let agent_command = launch.command.clone();
@@ -542,7 +545,15 @@ impl Input {
                 });
                 let controller = self.ai_controller.clone();
 
-                match crate::ai::acp_session::AcpSessionModel::spawn_agent(&launch, task_id, cwd) {
+                match crate::ai::acp_session::AcpSessionModel::spawn_agent(
+                    &launch,
+                    task_id,
+                    /*needs_task*/ true,
+                    cwd,
+                    // A session started here is a new one; there is no
+                    // earlier session this is continuing.
+                    /*resume*/ None,
+                ) {
                     Ok(pending) => {
                         let session = ctx.add_model(|ctx| {
                             crate::ai::acp_session::AcpSessionModel::new(
@@ -557,7 +568,10 @@ impl Input {
                         });
                         // Each agent keeps its own conversation, so starting
                         // one does not silence another already running.
-                        self.acp_sessions.insert(conversation_id, session);
+                        crate::ai::acp_sessions::AcpSessions::handle(ctx)
+                            .update(ctx, |sessions, _ctx| {
+                                sessions.insert(conversation_id, session)
+                            });
 
                         // The conversation is created behind the terminal, so
                         // without this the agent would be running and invisible
@@ -571,6 +585,123 @@ impl Input {
                     Err(error) => {
                         log::warn!("could not start the ACP agent {agent_command}: {error}");
                         show_error_toast(format!("Could not start {agent_command}: {error}"), ctx)
+                    }
+                }
+            }
+            SlashCommandKind::AcpFork => {
+                let Some(source_id) = self
+                    .ai_context_model
+                    .as_ref(ctx)
+                    .selected_conversation_id(ctx)
+                else {
+                    show_error_toast("No conversation to continue from".to_owned(), ctx);
+                    return true;
+                };
+
+                // Reading the transcript before forking keeps it to what the
+                // previous agent actually said, without the copy's own
+                // scaffolding.
+                let history = BlocklistAIHistoryModel::as_ref(ctx);
+                let Some(source) = history.conversation(&source_id) else {
+                    show_error_toast("That conversation is no longer open".to_owned(), ctx);
+                    return true;
+                };
+                let transcript = source.export_to_markdown(None);
+                let source = source.clone();
+
+                let harness = argument
+                    .map(|argument| argument.trim().trim_start_matches(command.name).trim())
+                    .filter(|argument| !argument.is_empty())
+                    .unwrap_or("claude");
+                let launch =
+                    <Harness as clap::ValueEnum>::from_str(harness, /*ignore_case*/ true)
+                        .ok()
+                        .and_then(crate::ai::acp_session::acp_launch_for)
+                        .unwrap_or_else(|| crate::ai::acp_session::AcpLaunch {
+                            command: harness.to_owned(),
+                            env: Vec::new(),
+                            title: harness.to_owned(),
+                            // A command typed by hand is not one of the
+                            // harnesses Warp knows how to start again.
+                            harness: Harness::Unknown,
+                        });
+
+                // Forking copies what came before so the new agent's answers
+                // read as a continuation rather than starting from nothing.
+                let forked = BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+                    history.fork_conversation(
+                        &source,
+                        "(Fork) ",
+                        /*preserve_task_ids*/ false,
+                        Some(&launch.title),
+                        ctx,
+                    )
+                });
+                let forked = match forked {
+                    Ok(forked) => forked,
+                    Err(error) => {
+                        show_error_toast(format!("Could not fork the conversation: {error}"), ctx);
+                        return true;
+                    }
+                };
+
+                let conversation_id = forked.id();
+                let warp_task_id = forked.get_root_task_id().clone();
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+                let terminal_surface_id = self.terminal_view_id;
+                let task_id = acp_bridge::TaskId(warp_task_id.to_string());
+
+                match crate::ai::acp_session::AcpSessionModel::spawn_agent(
+                    &launch,
+                    task_id,
+                    /*needs_task*/ true,
+                    cwd,
+                    // A session started here is a new one; there is no
+                    // earlier session this is continuing.
+                    /*resume*/ None,
+                ) {
+                    Ok(pending) => {
+                        let stream_id = crate::ai::blocklist::ResponseStreamId::for_acp_session();
+                        let controller = self.ai_controller.clone();
+                        let session = ctx.add_model(|ctx| {
+                            crate::ai::acp_session::AcpSessionModel::new(
+                                pending,
+                                conversation_id,
+                                stream_id,
+                                warp_task_id,
+                                controller,
+                                terminal_surface_id,
+                                ctx,
+                            )
+                        });
+
+                        // The transcript is framed as a record rather than as
+                        // the agent's own memory, so it does not claim to have
+                        // run commands another agent ran.
+                        session.update(ctx, |session, ctx| {
+                            session.prompt(
+                                format!(
+                                    "Here is a transcript of this conversation so far, handled \
+                                     by a different agent. Read it as background; you did not \
+                                     do any of it yourself.\n\n{transcript}\n\nSummarise \
+                                     where things stand, then wait for my next question.",
+                                ),
+                                ctx,
+                            )
+                        });
+                        crate::ai::acp_sessions::AcpSessions::handle(ctx)
+                            .update(ctx, |sessions, _ctx| {
+                                sessions.insert(conversation_id, session)
+                            });
+
+                        ctx.emit(Event::EnterAgentView {
+                            initial_prompt: None,
+                            conversation_id: Some(conversation_id),
+                            origin: AgentViewEntryOrigin::SlashCommand { trigger },
+                        });
+                    }
+                    Err(error) => {
+                        show_error_toast(format!("Could not start {}: {error}", launch.title), ctx)
                     }
                 }
             }
