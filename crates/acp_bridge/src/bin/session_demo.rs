@@ -31,6 +31,10 @@ struct Cli {
     /// Which option to pick when the agent asks permission.
     #[arg(long, default_value_t = 0)]
     answer: usize,
+
+    /// Continue the agent's own session with this id instead of opening one.
+    #[arg(long)]
+    resume: Option<String>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -42,6 +46,7 @@ fn main() -> anyhow::Result<()> {
         &[],
         std::env::current_dir()?,
         TaskId("session-task".to_owned()),
+        cli.resume,
     )?;
 
     let mut prompts = cli.prompt.into_iter();
@@ -58,6 +63,9 @@ fn main() -> anyhow::Result<()> {
                 for action in &actions {
                     println!("{}", describe_action(action));
                 }
+            }
+            SessionEvent::Started { session_id } => {
+                eprintln!("▸ session {session_id}");
             }
             SessionEvent::PermissionRequested {
                 question_id,

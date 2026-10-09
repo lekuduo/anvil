@@ -49,6 +49,44 @@ pub mod session;
 mod describe;
 pub use describe::describe_action;
 
+/// Rewrites which task an action applies to.
+///
+/// A conversation can renumber its tasks after a session has started — a copy
+/// does it as it is restored into a pane — and an action naming the old one is
+/// rejected. Retargeting at the moment of applying keeps output going where
+/// the conversation currently expects it.
+pub fn retarget_action(action: &mut ClientAction, task_id: &TaskId) {
+    let Some(inner) = action.action.as_mut() else {
+        return;
+    };
+    match inner {
+        client_action::Action::CreateTask(create) => {
+            if let Some(task) = create.task.as_mut() {
+                task.id = task_id.0.clone();
+            }
+        }
+        client_action::Action::AddMessagesToTask(add) => {
+            add.task_id = task_id.0.clone();
+            for message in &mut add.messages {
+                message.task_id = task_id.0.clone();
+            }
+        }
+        client_action::Action::AppendToMessageContent(append) => {
+            append.task_id = task_id.0.clone();
+            if let Some(message) = append.message.as_mut() {
+                message.task_id = task_id.0.clone();
+            }
+        }
+        client_action::Action::UpdateTaskMessage(update) => {
+            update.task_id = task_id.0.clone();
+            if let Some(message) = update.message.as_mut() {
+                message.task_id = task_id.0.clone();
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Builds the action that makes a conversation's task ready for output.
 ///
 /// A conversation starts with an optimistically created root task, which Warp
@@ -65,6 +103,40 @@ pub fn create_task(task_id: &TaskId, description: &str) -> ClientAction {
             }),
         })),
     }
+}
+
+/// Builds the record of a question the user asked.
+///
+/// The exchange a turn opens already shows the question, but an exchange's
+/// input is not written to disk — only a task's messages are, and a
+/// conversation whose root task holds no question is dropped on the next
+/// launch as having no initial query. Recording it here is what lets the
+/// conversation be found again. On restore Warp reads this back as the
+/// exchange's input rather than as output, so it is the same question in the
+/// same place rather than a second copy.
+pub fn user_query(task_id: &TaskId, text: &str) -> Vec<ClientAction> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    let message = Message {
+        id: uuid::Uuid::new_v4().to_string(),
+        task_id: task_id.0.clone(),
+        message: Some(MessageKind::UserQuery(UserQuery {
+            query: text.to_owned(),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+
+    vec![ClientAction {
+        action: Some(client_action::Action::AddMessagesToTask(
+            AddMessagesToTask {
+                task_id: task_id.0.clone(),
+                messages: vec![message],
+            },
+        )),
+    }]
 }
 
 /// Builds a message that tells the user something about the session itself.
@@ -238,7 +310,14 @@ impl Translator {
                     // agent supplies one; `title` is always present but is
                     // written for people.
                     name: call.name.clone().unwrap_or_else(|| call.title.clone()),
-                    args: json_to_struct(call.raw_input.as_ref()),
+                    // A call is announced before its arguments finish
+                    // streaming, so they are usually absent here and arrive
+                    // in a later update. Warp rejects a call with no
+                    // arguments at all, and the rejection leaves the task
+                    // unusable for everything after it, so an announcement
+                    // with nothing to show yet carries an empty set rather
+                    // than none.
+                    args: Some(json_to_struct(call.raw_input.as_ref()).unwrap_or_default()),
                     ..Default::default()
                 })),
             })),

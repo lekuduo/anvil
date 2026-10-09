@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
     ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest, RequestPermissionRequest,
-    SessionNotification, TextContent,
+    ResumeSessionRequest, SessionId, SessionNotification, TextContent,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, ConnectionTo};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -37,6 +37,13 @@ pub enum SessionEvent {
         question_id: String,
         actions: Vec<ClientAction>,
     },
+    /// The agent opened its session and named it.
+    ///
+    /// The id belongs to the agent's own storage, and naming it again in a
+    /// later process is what lets a conversation outlive the one it started
+    /// in. It arrives before any output, since nothing can be produced until
+    /// there is a session to produce it.
+    Started { session_id: String },
     /// The prompt finished. The agent is idle but the session is still open.
     TurnEnded,
     /// The session ended and no further events will arrive.
@@ -81,6 +88,11 @@ impl Session {
     /// agent they drive, which matters because an adapter fetched by npm puts
     /// its own bundled copy first on `PATH`.
     ///
+    /// `resume` names a session the agent already has, from an earlier run of
+    /// this program. Resuming continues that session rather than replaying it:
+    /// the conversation it produced is already on screen, restored from disk,
+    /// so replaying would show everything a second time.
+    ///
     /// Returns the session and the channel its events arrive on. The agent is
     /// spawned on the session's own runtime, so this does not block beyond
     /// creating that runtime.
@@ -89,6 +101,7 @@ impl Session {
         env: &[(String, String)],
         cwd: std::path::PathBuf,
         task_id: TaskId,
+        resume: Option<String>,
     ) -> anyhow::Result<(Self, UnboundedReceiver<SessionEvent>)> {
         // The command arrives as a shell-style string, so it is split the way
         // a shell would before becoming a launch configuration. Building the
@@ -111,7 +124,7 @@ impl Session {
         let (command_tx, command_rx) = unbounded_channel();
         let (event_tx, event_rx) = unbounded_channel();
 
-        runtime.spawn(run_session(agent, cwd, task_id, command_rx, event_tx));
+        runtime.spawn(run_session(agent, cwd, task_id, resume, command_rx, event_tx));
 
         Ok((
             Self {
@@ -138,6 +151,7 @@ async fn run_session(
     agent: AcpAgent,
     cwd: std::path::PathBuf,
     task_id: TaskId,
+    resume: Option<String>,
     commands: UnboundedReceiver<SessionCommand>,
     events: UnboundedSender<SessionEvent>,
 ) {
@@ -150,6 +164,7 @@ async fn run_session(
     let permission_events = events.clone();
     let permission_commands = Arc::clone(&commands);
     let turn_events = events.clone();
+    let started_events = events.clone();
 
     let outcome = agent_client_protocol::Client
         .builder()
@@ -206,10 +221,31 @@ async fn run_session(
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
-            let session = connection
-                .send_request(NewSessionRequest::new(cwd))
-                .block_task()
-                .await?;
+            // Resuming reuses the id the agent already knows; opening a
+            // session asks it for a new one. Either way the id is reported so
+            // the next run of this program can ask for the same session.
+            let session_id = match resume {
+                Some(session_id) => {
+                    connection
+                        .send_request(ResumeSessionRequest::new(
+                            SessionId::from(session_id.clone()),
+                            cwd,
+                        ))
+                        .block_task()
+                        .await?;
+                    SessionId::from(session_id)
+                }
+                None => {
+                    connection
+                        .send_request(NewSessionRequest::new(cwd))
+                        .block_task()
+                        .await?
+                        .session_id
+                }
+            };
+            let _ = started_events.send(SessionEvent::Started {
+                session_id: session_id.to_string(),
+            });
 
             // Prompts arrive one at a time and each runs to completion, since
             // an agent handles one turn per session at a time.
@@ -223,7 +259,7 @@ async fn run_session(
 
                 connection
                     .send_request(PromptRequest::new(
-                        session.session_id.clone(),
+                        session_id.clone(),
                         vec![ContentBlock::Text(TextContent::new(prompt))],
                     ))
                     .block_task()

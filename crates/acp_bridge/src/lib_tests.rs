@@ -267,6 +267,23 @@ fn tool_calls_become_generic_mcp_calls() {
 }
 
 #[test]
+fn a_call_announced_before_its_arguments_still_carries_an_argument_set() {
+    let mut translator = translator();
+
+    // An agent announces a call and streams its arguments afterwards, so
+    // `raw_input` is absent here. Warp rejects a call whose arguments are
+    // missing outright, and that rejection leaves the task unable to accept
+    // anything further — the conversation stops rendering mid-answer.
+    let actions = translator.translate(&SessionUpdate::ToolCall(tool_call("call-1", "Terminal")));
+
+    let Some(tool_call::Tool::CallMcpTool(mcp)) = added_tool_call(&actions[0]).tool else {
+        panic!("expected an MCP tool call");
+    };
+    let args = mcp.args.expect("an announced call must carry an argument set");
+    assert!(args.fields.is_empty());
+}
+
+#[test]
 fn a_programmatic_name_is_preferred_over_the_human_title() {
     let mut translator = translator();
 
@@ -324,7 +341,9 @@ fn input_that_is_not_an_object_is_dropped_rather_than_reshaped() {
     let mut translator = translator();
 
     // Warp's arguments are named fields. A bare string has no field name to
-    // live under, and inventing one would misrepresent the call.
+    // live under, and inventing one would misrepresent the call. Dropping it
+    // leaves the call with nothing to show, which is still an argument set:
+    // omitting the set entirely is what Warp rejects.
     let actions = translator.translate(&SessionUpdate::ToolCall(
         tool_call("call-1", "Terminal").raw_input(Some(serde_json::json!("just a string"))),
     ));
@@ -332,7 +351,7 @@ fn input_that_is_not_an_object_is_dropped_rather_than_reshaped() {
     let Some(tool_call::Tool::CallMcpTool(mcp)) = added_tool_call(&actions[0]).tool else {
         panic!("expected an MCP tool call");
     };
-    assert!(mcp.args.is_none());
+    assert!(mcp.args.is_some_and(|args| args.fields.is_empty()));
 }
 
 #[test]
