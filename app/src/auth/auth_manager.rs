@@ -928,7 +928,9 @@ impl AuthManager {
     /// they're fully logged in, a second redirect targeting the same user is
     /// redundant and should not produce a user-visible error.
     fn should_silently_ignore_stale_redirect(&self, incoming_user_uid: &Option<UserUid>) -> bool {
-        if self.auth_state.is_anonymous_or_logged_out() {
+        // The sign-in flow is the one place that needs the credentials as they
+        // actually are, rather than the answer the rest of the app is given.
+        if self.auth_state.is_anonymous_or_logged_out_for_auth() {
             return false;
         }
         match (self.auth_state.user_id(), incoming_user_uid) {

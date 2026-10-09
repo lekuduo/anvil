@@ -349,12 +349,28 @@ impl AuthState {
     }
 
     /// Returns whether the user should be treated as not having a full account.
-    /// True if the user is anonymous OR if there is no user at all (fully logged out).
     ///
-    /// Note: uses `unwrap_or(true)` intentionally (not `unwrap_or_default()`) so that
-    /// during the transient state where credentials exist but user data hasn't loaded
-    /// yet, the user is conservatively treated as lacking a full account.
+    /// Always false here. This build's agents run as local processes and its
+    /// conversations are stored on this machine, so there is no account for
+    /// them to belong to and nothing an account would unlock. Upstream uses
+    /// this to gate features behind signing up; answering it honestly would
+    /// hide local work behind a prompt to join a service this build does not
+    /// talk to — most visibly the conversation list, which is the only way
+    /// back to a conversation after a restart.
+    ///
+    /// This is deliberately not [`is_logged_in`](Self::is_logged_in), which
+    /// still reports the truth: code that needs a token to reach the server
+    /// must keep seeing that there is none, rather than being told to try.
     pub fn is_anonymous_or_logged_out(&self) -> bool {
+        false
+    }
+
+    /// Whether the user is anonymous or logged out as the credentials
+    /// actually say.
+    ///
+    /// Kept for the sign-in flow itself, which has to distinguish the states
+    /// it is moving between.
+    pub fn is_anonymous_or_logged_out_for_auth(&self) -> bool {
         !self.is_logged_in() || self.is_user_anonymous().unwrap_or(true)
     }
 
