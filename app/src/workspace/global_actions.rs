@@ -18,6 +18,7 @@ use crate::terminal::alt_screen_reporting::AltScreenReporting;
 use crate::terminal::general_settings::GeneralSettings;
 use crate::undo_close::UndoCloseStack;
 use crate::workspace::cross_window_tab_drag::CrossWindowTabDrag;
+use crate::workspace::last_session::LastSession;
 use crate::workspace::{Workspace, WorkspaceAction};
 use crate::{GlobalResourceHandlesProvider, auth};
 
@@ -161,6 +162,23 @@ fn save_app(_: &(), ctx: &mut AppContext) {
 
     // Only compute the app state if we're definitely going to use it.
     let app_state = get_app_state(ctx);
+
+    // Closing the last window leaves the application running with nothing on
+    // screen, and `save_app` fires from that close. The snapshot describes an
+    // empty application rather than a session, and saving is a delete followed
+    // by an insert, so persisting it replaces the layout the user had with
+    // nothing — before they have asked for it back. The next window would then
+    // open empty and the work would read as lost.
+    if app_state.windows.is_empty() {
+        return;
+    }
+
+    // Opening a window when none are left restores this rather than starting
+    // empty, since by then the only snapshot available describes no windows.
+    LastSession::handle(ctx).update(ctx, |last_session, _ctx| {
+        last_session.remember(&app_state);
+    });
+
     let event = ModelEvent::Snapshot(app_state);
 
     if let Err(err) = model_event_sender.send(event) {

@@ -1115,8 +1115,7 @@ fn open_new_agent_tab_or_window(ctx: &mut AppContext) {
 
 /// Dispatch event to open a new Warp window
 fn open_new_window(ctx: &mut AppContext) {
-    ctx.dispatch_global_action("root_view:open_new", &());
-    ctx.dispatch_global_action("workspace:save_app", &());
+    crate::workspace::last_session::open_window_restoring_last_session(ctx);
 }
 
 /// No-op updater function for custom menu items that never change.

@@ -138,6 +138,20 @@ impl RestoredAgentConversations {
     }
 
     /// Takes and returns AIConversations for the given IDs, sorted by first exchange start time.
+    /// Allows every conversation to be restored again.
+    ///
+    /// Handing a conversation out once per run stops a single startup pass
+    /// from restoring it into two panes at the same time. Reopening a window
+    /// after the last one closed is a later restore rather than part of that
+    /// pass: no pane holds anything, so the conversations the previous layout
+    /// had are free to come back. Cached copies are dropped with the record,
+    /// so what comes back is read fresh rather than from before the panes
+    /// closed.
+    pub fn allow_restoring_again(&mut self) {
+        self.taken.clear();
+        self.conversations.clear();
+    }
+
     pub fn take_conversations(
         &mut self,
         conversation_ids: &[AIConversationId],

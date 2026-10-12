@@ -1326,6 +1326,11 @@ fn run_internal(mut launch_mode: LaunchMode) -> Result<()> {
         // be forked into one pane while its agent was started in another.
         ctx.add_singleton_model(|_ctx| crate::ai::acp_sessions::AcpSessions::new());
 
+        // A window opened after the last one closed comes back to the layout
+        // that was there, which the snapshot taken at that moment no longer
+        // describes.
+        ctx.add_singleton_model(|_ctx| crate::workspace::last_session::LastSession::new());
+
         // Register user preferences.  This must be done before initializing
         // feature flags or experiments, both of which check user preferences for
         // overrides.
@@ -2894,8 +2899,7 @@ pub(crate) fn app_callbacks(
             // e.g. clicking on the Dock icon. It is NOT called from the New Window
             // menu item.
             App::record_last_active_timestamp();
-            ctx.dispatch_global_action("root_view:open_new", &());
-            ctx.dispatch_global_action("workspace:save_app", &());
+            crate::workspace::last_session::open_window_restoring_last_session(ctx);
         })),
         on_open_urls: Some(Box::new(move |urls, ctx| {
             for url in &urls {

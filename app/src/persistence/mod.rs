@@ -91,6 +91,28 @@ static CURRENT_SCOPE: OnceLock<PersistenceScope> = OnceLock::new();
 /// Returns the scope [`initialize`] was called with, defaulting to
 /// [`PersistenceScope::App`] when persistence has not been initialized (e.g.
 /// tests that construct models directly).
+/// Reads the saved terminal blocks for every pane.
+///
+/// A snapshot taken while running describes the windows and panes that are
+/// open but not what is in them: blocks are written to the database on their
+/// own path, and `get_app_state` leaves the field empty. Restoring a layout
+/// outside of launch therefore has to read them back, or the panes come back
+/// structurally correct and visibly blank.
+#[cfg(feature = "local_fs")]
+pub fn read_restored_blocks() -> Option<
+    HashMap<crate::app_state::PaneUuid, Vec<crate::ai::blocklist::SerializedBlockListItem>>,
+> {
+    let database_url = database_file_path_for_current_scope();
+    let mut conn = establish_ro_connection(database_url.to_str()?).ok()?;
+    match block_list::get_all_restored_blocks(&mut conn) {
+        Ok(blocks) => Some(blocks),
+        Err(error) => {
+            log::warn!("could not read the saved terminal blocks: {error}");
+            None
+        }
+    }
+}
+
 pub fn current_scope() -> PersistenceScope {
     CURRENT_SCOPE
         .get()
