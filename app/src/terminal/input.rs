@@ -5875,6 +5875,7 @@ impl Input {
                     initial_prompt: None,
                     initial_attachments: vec![],
                     destination,
+                                    acp_harness: None,
                 });
 
                 let is_in_agent_view = FeatureFlag::AgentView.is_enabled()
@@ -13973,6 +13974,9 @@ impl Input {
             self.inline_plan_menu_view
                 .update(ctx, |view, ctx| view.accept_selected_item(ctx));
             return;
+        } else if self.submit_command_to_acp_session(ctx) {
+            // A command typed in a local agent's conversation is the agent's:
+            // its `/model` chooses among its models, not Warp's.
         } else if self.suggestions_mode_model.as_ref(ctx).is_slash_commands() {
             if self.is_cloud_mode_input_v2_composing(ctx) {
                 if let Some(view) = self.cloud_mode_v2_slash_commands_view.clone() {
@@ -15168,6 +15172,63 @@ impl Input {
             sessions.insert(conversation_id, session);
         });
         Ok(())
+    }
+
+    /// Sends a `/` command to the local agent this conversation is held by.
+    ///
+    /// This build talks to agents that run here and own their commands and
+    /// settings, so in their conversation a command is theirs. Warp's own
+    /// commands of the same name were written for a hosted agent: Warp's
+    /// `/model` lists Warp's models, which mean nothing to this one.
+    ///
+    /// Settings the agent exposes — its model, permission mode and reasoning
+    /// level — open as a choice card listing what the agent reported. Any
+    /// other command goes to the agent as typed, which is how agents expect to
+    /// receive them.
+    fn submit_command_to_acp_session(&mut self, ctx: &mut ViewContext<Self>) -> bool {
+        let typed = self.editor.as_ref(ctx).buffer_text(ctx).trim().to_owned();
+        let Some(command) = typed.strip_prefix('/') else {
+            return false;
+        };
+        if !self.agent_view_controller.as_ref(ctx).is_active() {
+            return false;
+        }
+        let Some(conversation_id) = self
+            .ai_context_model
+            .as_ref(ctx)
+            .selected_conversation_id(ctx)
+        else {
+            return false;
+        };
+        let Some(session) = crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
+            .get(&conversation_id)
+            .cloned()
+        else {
+            return false;
+        };
+
+        let name = command.split_whitespace().next().unwrap_or_default();
+        let setting_category = match name {
+            "model" => Some("model"),
+            "mode" => Some("mode"),
+            "effort" | "thinking" => Some("thought_level"),
+            _ => None,
+        };
+
+        let handled = session.update(ctx, |session, ctx| match setting_category {
+            Some(category) if session.ask_setting(category, typed.clone(), ctx) => true,
+            _ => {
+                session.prompt(typed.clone(), ctx);
+                true
+            }
+        });
+
+        self.close_input_suggestions(/*should_focus_input=*/ true, ctx);
+        self.editor.update(ctx, |editor, ctx| {
+            editor.clear_buffer(ctx);
+        });
+        ctx.emit(Event::ExecuteAIQuery);
+        handled
     }
 
     fn submit_to_acp_session(&mut self, ctx: &mut ViewContext<Self>) -> bool {

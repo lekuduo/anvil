@@ -1114,6 +1114,7 @@ impl ConversationDetailsPanel {
                     initial_prompt: None,
                     initial_attachments: vec![],
                     destination: ForkedConversationDestination::NewTab,
+                                    acp_harness: None,
                 });
             }
             AgentDetailsButtonEvent::ViewDetails { .. } => {

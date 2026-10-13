@@ -6558,6 +6558,7 @@ impl TypedActionView for AIBlock {
                             summarization_prompt: None,
                             initial_prompt: None,
                             destination: ForkedConversationDestination::SplitPane,
+                                                    acp_harness: None,
                         },
                     );
                 }

@@ -139,6 +139,66 @@ pub fn user_query(task_id: &TaskId, text: &str) -> Vec<ClientAction> {
     }]
 }
 
+/// Builds a choice card for one of the agent's own settings.
+///
+/// A model picker in an agent's conversation offers that agent's models, as
+/// the agent described them, rather than a list belonging to anything else.
+/// The current value is the recommended one so the card opens on it.
+pub fn setting_question(
+    task_id: &TaskId,
+    question_id: &str,
+    setting: &session::AgentSetting,
+) -> Vec<ClientAction> {
+    let options = setting
+        .choices
+        .iter()
+        .map(|choice| ask_user_question::Option {
+            label: choice_label(choice),
+        })
+        .collect();
+    let current = setting
+        .choices
+        .iter()
+        .position(|choice| choice.value == setting.current_value)
+        // The field is not optional; a current value the agent did not list
+        // among its choices falls back to the first, as the permission card does.
+        .unwrap_or(0) as i32;
+
+    let message = Message {
+        id: uuid::Uuid::new_v4().to_string(),
+        task_id: task_id.0.clone(),
+        message: Some(MessageKind::ToolCall(WarpToolCall {
+            tool_call_id: question_id.to_owned(),
+            tool: Some(tool_call::Tool::AskUserQuestion(AskUserQuestion {
+                questions: vec![ask_user_question::Question {
+                    question_id: question_id.to_owned(),
+                    question: setting.name.clone(),
+                    question_type: Some(
+                        ask_user_question::question::QuestionType::MultipleChoice(
+                            ask_user_question::MultipleChoice {
+                                options,
+                                recommended_option_index: current,
+                                is_multiselect: false,
+                                supports_other: false,
+                            },
+                        ),
+                    ),
+                }],
+            })),
+        })),
+        ..Default::default()
+    };
+
+    vec![ClientAction {
+        action: Some(client_action::Action::AddMessagesToTask(
+            AddMessagesToTask {
+                task_id: task_id.0.clone(),
+                messages: vec![message],
+            },
+        )),
+    }]
+}
+
 /// Builds a message that tells the user something about the session itself.
 ///
 /// An agent says nothing until it is asked something, so a conversation opened
@@ -765,5 +825,18 @@ fn append_action(task_id: &TaskId, message_id: String, stream: Stream, text: &st
                 }),
             },
         )),
+    }
+}
+
+/// The text a setting choice is shown with.
+///
+/// Agents often write a description that begins with the choice's own name —
+/// "Opus 5.5 · Best for everyday tasks" for "Opus 5.5" — so the name is only
+/// prefixed when the description does not already carry it.
+pub fn choice_label(choice: &session::AgentSettingChoice) -> String {
+    match &choice.description {
+        Some(description) if description.starts_with(&choice.name) => description.clone(),
+        Some(description) => format!("{} — {}", choice.name, description),
+        None => choice.name.clone(),
     }
 }

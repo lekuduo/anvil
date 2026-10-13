@@ -10,10 +10,11 @@
 //! one and Warp's models are not `Send`. Everything crossing back is already
 //! translated, so nothing here touches an ACP type.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use acp_bridge::TaskId;
-use acp_bridge::session::{Session, SessionCommand, SessionEvent};
+use acp_bridge::session::{AgentCommand, AgentSetting, Session, SessionCommand, SessionEvent};
+use ai::agent::action_result::AskUserQuestionAnswerItem;
 use ai::skills::SkillPathOrigin;
 use ai_types::AIConversationId;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -317,13 +318,19 @@ pub(crate) struct AcpSessionModel {
     /// Taken while an event is being awaited and put back afterwards, since
     /// the wait happens off the model thread.
     events: Option<UnboundedReceiver<SessionEvent>>,
-    /// The dialog currently waiting on the user, if any. Kept so an answer
-    /// can be routed back to the request that raised it.
-    pending_permission: Option<String>,
+    /// The questions shown to the user that the agent is waiting on, by the
+    /// id the card was shown with. Kept so an answer reaches the request that
+    /// raised it, and a stale one is recognised rather than misrouted.
+    pending_questions: HashMap<String, PendingQuestion>,
     /// Whether an exchange is open for a turn that has not reported its end.
     turn_open: bool,
     /// Questions asked while a turn was running, sent as turns end.
     queued_prompts: VecDeque<String>,
+    /// What the agent says it answers to. An agent owns its own commands and
+    /// settings — its models are not Warp's models — so what a menu offers in
+    /// this conversation comes from here rather than from Warp's own lists.
+    commands: Vec<AgentCommand>,
+    settings: Vec<AgentSetting>,
     /// Which harness is running and where, recorded once it names its session.
     harness: Harness,
     cwd: std::path::PathBuf,
@@ -402,9 +409,11 @@ impl AcpSessionModel {
             controller,
             task_id,
             events: Some(pending.events),
-            pending_permission: None,
+            pending_questions: HashMap::new(),
             turn_open: pending.exchange_open,
             queued_prompts: VecDeque::new(),
+            commands: Vec::new(),
+            settings: Vec::new(),
             harness: pending.harness,
             cwd: pending.cwd,
         };
@@ -507,25 +516,183 @@ impl AcpSessionModel {
         });
     }
 
-    /// Answers the dialog the agent is waiting on.
+    /// Hands the user's answer to a question back to the agent.
     ///
-    /// Does nothing when no dialog is open: an answer with nothing to apply it
-    /// to would be routed to whichever request came next.
-    pub(crate) fn answer_permission(&mut self, chosen_index: usize) {
-        let Some(question_id) = self.pending_permission.take() else {
+    /// `answers` is what Warp recorded for the card; an empty one means the
+    /// card was dismissed. A question this session does not have pending is
+    /// ignored rather than applied to whichever request came next.
+    pub(crate) fn answer_question(
+        &mut self,
+        question_id: &str,
+        answers: &[AskUserQuestionAnswerItem],
+        ctx: &mut ModelContext<Self>,
+    ) {
+        // The answer arrives from inside the controller's own update, and
+        // acting on it reaches back into the controller to close the turn.
+        // Doing that now would update the controller from within itself, so
+        // it waits until the controller is done.
+        let question_id = question_id.to_owned();
+        let answers = answers.to_vec();
+        ctx.spawn(async {}, move |session, (), ctx| {
+            session.apply_answer(&question_id, &answers, ctx);
+        });
+    }
+
+    fn apply_answer(
+        &mut self,
+        question_id: &str,
+        answers: &[AskUserQuestionAnswerItem],
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let Some(pending) = self.pending_questions.remove(question_id) else {
             return;
         };
-        if let Err(error) = self.session.send(SessionCommand::AnswerPermission {
-            question_id,
-            chosen_index,
-        }) {
-            log::warn!("could not answer the agent's permission request: {error}");
+        let chosen = answers.iter().find_map(|answer| match answer {
+            AskUserQuestionAnswerItem::Answered {
+                question_id: answered,
+                selected_options,
+                ..
+            } if answered == question_id => selected_options.first().cloned(),
+            _ => None,
+        });
+
+        match pending {
+            PendingQuestion::Permission { option_labels } => {
+                // An answer that is not one of the options shown cancels the
+                // request: granting something else would be granting a
+                // permission the user did not choose.
+                let chosen_index = chosen
+                    .and_then(|label| option_labels.iter().position(|shown| *shown == label))
+                    .unwrap_or(usize::MAX);
+                if let Err(error) = self.session.send(SessionCommand::AnswerPermission {
+                    question_id: question_id.to_owned(),
+                    chosen_index,
+                }) {
+                    log::warn!("could not answer the agent's permission request: {error}");
+                }
+            }
+            PendingQuestion::Setting {
+                setting_id,
+                setting_name,
+                choices,
+            } => {
+                if let Some((value, name)) = chosen.and_then(|label| {
+                    choices
+                        .iter()
+                        .find(|(_, _, shown)| *shown == label)
+                        .map(|(value, name, _)| (value.clone(), name.clone()))
+                }) {
+                    self.set_setting(setting_id, value);
+                    let task_id = self.current_task_id(ctx);
+                    if let Some(task_id) = task_id {
+                        let actions = acp_bridge::status_message(
+                            &task_id,
+                            &format!("{setting_name}: {name}"),
+                        );
+                        self.apply_actions(actions, ctx);
+                    }
+                }
+                // A setting is changed outside of any turn the agent runs, so
+                // the exchange opened to ask is closed here once it is answered.
+                self.close_turn(ctx);
+                self.start_next_queued_turn(ctx);
+            }
         }
+    }
+
+    /// Shows a card for one of the agent's settings, if it has one in
+    /// `category`. Returns false when it does not, so the caller can treat
+    /// the input as something else.
+    pub(crate) fn ask_setting(
+        &mut self,
+        category: &str,
+        typed: String,
+        ctx: &mut ModelContext<Self>,
+    ) -> bool {
+        let Some(setting) = self.settings_in(category).next().cloned() else {
+            return false;
+        };
+        if self.turn_open {
+            // A card in the middle of the agent's answer would sit among its
+            // output and be easy to miss, so this waits like a question would.
+            self.queued_prompts.push_back(typed);
+            return true;
+        }
+
+        self.open_turn(Some(typed), ctx);
+        let Some(task_id) = self.current_task_id(ctx) else {
+            self.close_turn(ctx);
+            return true;
+        };
+        let question_id = format!("acp-setting-{}", uuid::Uuid::new_v4());
+        let actions = acp_bridge::setting_question(&task_id, &question_id, &setting);
+        self.apply_actions(actions, ctx);
+        self.pending_questions.insert(
+            question_id.clone(),
+            PendingQuestion::Setting {
+                setting_id: setting.id.clone(),
+                setting_name: setting.name.clone(),
+                choices: setting
+                    .choices
+                    .iter()
+                    .map(|choice| {
+                        (
+                            choice.value.clone(),
+                            choice.name.clone(),
+                            acp_bridge::choice_label(choice),
+                        )
+                    })
+                    .collect(),
+            },
+        );
+        self.make_answerable(&question_id, ctx);
+        true
+    }
+
+    /// Lets the user answer a question as soon as it is shown.
+    fn make_answerable(&mut self, question_id: &str, ctx: &mut ModelContext<Self>) {
+        let conversation_id = self.conversation_id;
+        let stream_id = self.stream_id.clone();
+        self.controller.update(ctx, |controller, ctx| {
+            controller.queue_acp_question(conversation_id, &stream_id, question_id, ctx);
+        });
+    }
+
+    /// The task output currently renders into.
+    fn current_task_id(&self, ctx: &ModelContext<Self>) -> Option<TaskId> {
+        BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&self.conversation_id)
+            .map(|conversation| TaskId(conversation.get_root_task_id().to_string()))
     }
 
     /// The conversation this session renders into.
     pub(crate) fn conversation_id(&self) -> AIConversationId {
         self.conversation_id
+    }
+
+    /// The commands this agent answers to.
+    pub(crate) fn commands(&self) -> &[AgentCommand] {
+        &self.commands
+    }
+
+    /// The settings this agent exposes, in the category asked for — "model",
+    /// "mode", "thought_level" and so on, as the agent classified them.
+    pub(crate) fn settings_in(&self, category: &str) -> impl Iterator<Item = &AgentSetting> {
+        self.settings
+            .iter()
+            .filter(move |setting| setting.category == category)
+    }
+
+    /// Changes one of the agent's settings.
+    pub(crate) fn set_setting(&mut self, id: String, value: String) {
+        // Kept locally as well so the menu shows the new value without waiting
+        // for the agent to report the change back.
+        if let Some(setting) = self.settings.iter_mut().find(|setting| setting.id == id) {
+            setting.current_value = value.clone();
+        }
+        if let Err(error) = self.session.send(SessionCommand::SetSetting { id, value }) {
+            log::warn!("could not change the agent's setting: {error}");
+        }
     }
 
     /// Records the session so a later run of Warp can continue it.
@@ -588,12 +755,23 @@ impl AcpSessionModel {
             SessionEvent::PermissionRequested {
                 question_id,
                 actions,
+                option_labels,
             } => {
                 log::info!("acp session asked for permission: {question_id}");
                 // Render the dialog first so the user can see what they are
                 // being asked before the answer is expected.
                 self.apply_actions(actions, ctx);
-                self.pending_permission = Some(question_id);
+                self.pending_questions.insert(
+                    question_id.clone(),
+                    PendingQuestion::Permission { option_labels },
+                );
+                self.make_answerable(&question_id, ctx);
+            }
+            SessionEvent::CommandsAvailable { commands } => {
+                self.commands = commands;
+            }
+            SessionEvent::SettingsAvailable { settings } => {
+                self.settings = settings;
             }
             SessionEvent::Started { session_id } => {
                 log::info!("acp session started: {session_id}");
@@ -666,4 +844,18 @@ impl AcpSessionModel {
 
 impl Entity for AcpSessionModel {
     type Event = ();
+}
+
+/// A question shown to the user, and what an answer to it means.
+enum PendingQuestion {
+    /// The agent is blocked on a permission decision.
+    Permission { option_labels: Vec<String> },
+    /// The user is choosing a value for one of the agent's settings. Each
+    /// choice is kept as the value the agent knows it by, its name, and the
+    /// label it was shown with.
+    Setting {
+        setting_id: String,
+        setting_name: String,
+        choices: Vec<(String, String, String)>,
+    },
 }

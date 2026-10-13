@@ -1268,6 +1268,7 @@ impl TypedActionView for ConversationListView {
                     initial_prompt: None,
                     initial_attachments: vec![],
                     destination: *destination,
+                                    acp_harness: None,
                 });
             }
             ConversationListViewAction::StartRename { id } => {

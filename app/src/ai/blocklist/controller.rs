@@ -461,13 +461,38 @@ impl BlocklistAIController {
         let team_context_resolver = UserWorkspaces::team_context_resolver(terminal_surface);
         ctx.subscribe_to_model(&action_model, move |me, _, event, ctx| {
             let BlocklistAIActionEvent::FinishedAction {
+                action_id,
                 conversation_id,
                 cancellation_reason,
-                ..
             } = event
             else {
                 return;
             };
+
+            // A local agent asked this question, and it is waiting on the
+            // answer over its own connection. There is no server to send a
+            // follow-up to: the answer is handed straight back to the agent.
+            if let Some(session) = crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
+                .get(conversation_id)
+                .cloned()
+            {
+                let answers = me
+                    .action_model
+                    .as_ref(ctx)
+                    .get_action_result(action_id)
+                    .and_then(|result| match &result.result {
+                        AIAgentActionResultType::AskUserQuestion(
+                            ai::agent::action_result::AskUserQuestionResult::Success { answers },
+                        ) => Some(answers.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let question_id = action_id.to_string();
+                session.update(ctx, |session, ctx| {
+                    session.answer_question(&question_id, &answers, ctx);
+                });
+                return;
+            }
             // `FinalizedExternally` (e.g. shell exit) means the conversation status and message
             // is set elsewhere through a dedicated path, so we must not trigger a follow-up or update conversation status here.
             let cancellation_outcome =
@@ -3113,6 +3138,57 @@ impl BlocklistAIController {
                 terminal_surface_id,
                 ctx,
             );
+            // Completing a response leaves the conversation in progress when
+            // it carried actions, since Warp then expects to send their results
+            // to a server and hear back. A local agent's turn has already
+            // ended by the time this runs and nothing follows it, so the
+            // conversation is idle now; otherwise it shows as still working.
+            history.update_conversation_status(
+                terminal_surface_id,
+                conversation_id,
+                ConversationStatus::Success,
+                ctx,
+            );
+        });
+    }
+
+    /// Makes a question a local agent asked answerable now.
+    ///
+    /// Warp runs the actions an answer produces once the response that carried
+    /// them has finished. A local agent that asks a question is still in the
+    /// middle of its turn, waiting on the answer, so that point never comes:
+    /// the question would be shown and could not be answered. It is queued
+    /// here instead, while the turn is still open.
+    pub(crate) fn queue_acp_question(
+        &mut self,
+        conversation_id: AIConversationId,
+        stream_id: &ResponseStreamId,
+        question_id: &str,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let action_id = crate::ai::agent::AIAgentActionId::from(question_id.to_owned());
+        let Some(action) = BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&conversation_id)
+            .and_then(|conversation| {
+                conversation
+                    .new_exchange_ids_for_response(stream_id)
+                    .into_iter()
+                    .filter_map(|id| conversation.exchange_with_id(id))
+                    .filter_map(|exchange| exchange.output_status.output())
+                    .find_map(|output| {
+                        output
+                            .get()
+                            .actions()
+                            .find(|action| action.id == action_id)
+                            .cloned()
+                    })
+            })
+        else {
+            log::warn!("the agent's question {question_id} is not in its conversation");
+            return;
+        };
+        self.action_model.update(ctx, |action_model, ctx| {
+            action_model.queue_actions(vec![action], conversation_id, ctx);
         });
     }
 

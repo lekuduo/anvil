@@ -339,16 +339,29 @@ impl View for AgentViewEntryBlock {
         }
 
         let conversation_id = self.conversation_id;
+        let entry_block_id = self.view_id;
+        let entry_block_position_id = get_agent_view_entry_block_position_id(entry_block_id);
         let icon_color = blended_colors::text_sub(theme, theme.background());
         let fork_button = ConstrainedBox::new(render_agent_view_block_button(
             Icon::ArrowSplit,
             icon_color,
             self.state_handles.fork_button.clone(),
             appearance,
-            move |ctx, _, _| {
-                ctx.dispatch_typed_action(EnterAgentBlockAction::ForkConversation {
+            {
+                let entry_block_position_id = entry_block_position_id.clone();
+                move |ctx: &mut EventContext, _: &AppContext, position: Vector2F| {
+                // A fork is where a conversation can change hands, so the
+                // button asks which agent carries it on rather than assuming.
+                let Some(entry_bounds) = ctx.element_position_by_id(&entry_block_position_id) else {
+                    log::warn!("Could not position the fork menu against its block.");
+                    return;
+                };
+                ctx.dispatch_typed_action(EnterAgentBlockAction::OpenForkMenu {
                     conversation_id,
+                    agent_view_entry_block_id: entry_block_id,
+                    position: position - entry_bounds.origin(),
                 });
+                }
             },
         ))
         .with_height(20.)
@@ -380,8 +393,6 @@ impl View for AgentViewEntryBlock {
             .with_child(open_conversation_button);
 
         let origin = self.origin.clone();
-        let entry_block_id = self.view_id;
-        let entry_block_position_id = get_agent_view_entry_block_position_id(entry_block_id);
         SavePosition::new(
             Hoverable::new(self.state_handles.block.clone(), move |hoverable_state| {
                 let background = if hoverable_state.is_hovered() {
@@ -439,8 +450,12 @@ pub enum AgentViewEntryBlockEvent {
         agent_view_entry_block_id: EntityId,
         position: Vector2F,
     },
-    ForkConversation {
+    /// The fork button was pressed; the agent to continue with is chosen from
+    /// the menu this opens.
+    OpenForkMenu {
         conversation_id: AIConversationId,
+        agent_view_entry_block_id: EntityId,
+        position: Vector2F,
     },
 }
 
@@ -458,8 +473,10 @@ pub enum EnterAgentBlockAction {
         agent_view_entry_block_id: EntityId,
         position: Vector2F,
     },
-    ForkConversation {
+    OpenForkMenu {
         conversation_id: AIConversationId,
+        agent_view_entry_block_id: EntityId,
+        position: Vector2F,
     },
 }
 
@@ -517,9 +534,15 @@ impl TypedActionView for AgentViewEntryBlock {
                     position: *position,
                 });
             }
-            EnterAgentBlockAction::ForkConversation { conversation_id } => {
-                ctx.emit(AgentViewEntryBlockEvent::ForkConversation {
+            EnterAgentBlockAction::OpenForkMenu {
+                conversation_id,
+                agent_view_entry_block_id,
+                position,
+            } => {
+                ctx.emit(AgentViewEntryBlockEvent::OpenForkMenu {
                     conversation_id: *conversation_id,
+                    agent_view_entry_block_id: *agent_view_entry_block_id,
+                    position: *position,
                 });
             }
         }

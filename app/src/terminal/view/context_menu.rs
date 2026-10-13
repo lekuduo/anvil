@@ -1,3 +1,4 @@
+use warp_cli::agent::Harness;
 use warpui::{SingletonEntity, UpdateView};
 
 use super::{
@@ -228,6 +229,7 @@ impl TerminalView {
         &self,
         conversation_id: AIConversationId,
         fork_from_exchange: Option<ForkFromExchange>,
+        acp_harness: Option<Harness>,
         ctx: &mut ViewContext<Self>,
     ) {
         ctx.dispatch_global_action(
@@ -239,6 +241,7 @@ impl TerminalView {
                 summarization_prompt: None,
                 initial_prompt: None,
                 destination: ForkedConversationDestination::SplitPane,
+                acp_harness,
             },
         );
     }
@@ -353,13 +356,7 @@ impl TerminalView {
                 .into_item(),
         );
 
-        items.push(
-            MenuItemFields::new("Fork")
-                .with_on_select_action(TerminalAction::ContextMenu(
-                    ContextMenuAction::ForkAIConversation { conversation_id },
-                ))
-                .into_item(),
-        );
+        items.extend(fork_harness_menu_items(conversation_id));
 
         if let Some(conversation_token) = self.conversation_server_token(conversation_id, ctx) {
             let server_output_id = self.conversation_debug_request_id(conversation_id, ctx);
@@ -397,6 +394,26 @@ impl TerminalView {
                 },
             },
             self.conversation_menu_items(conversation_id, ctx),
+            ctx,
+        );
+    }
+
+    /// Opens the menu the fork button raises: which agent carries the copy on.
+    pub(super) fn open_agent_view_entry_fork_menu(
+        &mut self,
+        conversation_id: AIConversationId,
+        agent_view_entry_block_id: EntityId,
+        position: Vector2F,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        self.show_context_menu(
+            ContextMenuState {
+                menu_type: ContextMenuType::AgentViewEntryConversation {
+                    agent_view_entry_block_id,
+                    position,
+                },
+            },
+            fork_harness_menu_items(conversation_id),
             ctx,
         );
     }
@@ -526,4 +543,31 @@ impl TerminalView {
             ctx.notify();
         });
     }
+}
+
+/// The agents a fork can be carried on with.
+///
+/// Forking is where a conversation can change hands — the point of one is
+/// often to ask a different agent — so the choice is named rather than
+/// assumed. Only the harnesses this build ships an adapter for are offered,
+/// since the others would fail at the point of starting.
+fn fork_harness_menu_items(
+    conversation_id: AIConversationId,
+) -> Vec<MenuItem<TerminalAction>> {
+    [
+        (Harness::Claude, "Fork with Claude Code"),
+        (Harness::Codex, "Fork with Codex"),
+    ]
+    .into_iter()
+    .map(|(acp_harness, label)| {
+        MenuItemFields::new(label)
+            .with_on_select_action(TerminalAction::ContextMenu(
+                ContextMenuAction::ForkAIConversation {
+                    conversation_id,
+                    acp_harness,
+                },
+            ))
+            .into_item()
+    })
+    .collect()
 }

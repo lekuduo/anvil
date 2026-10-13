@@ -64,12 +64,27 @@ fn main() -> anyhow::Result<()> {
                     println!("{}", describe_action(action));
                 }
             }
+            SessionEvent::CommandsAvailable { commands } => {
+                eprintln!("▸ {} commands available", commands.len());
+            }
+            SessionEvent::SettingsAvailable { settings } => {
+                for setting in &settings {
+                    eprintln!(
+                        "▸ [{}] {} = {} ({} choices)",
+                        setting.category,
+                        setting.name,
+                        setting.current_value,
+                        setting.choices.len()
+                    );
+                }
+            }
             SessionEvent::Started { session_id } => {
                 eprintln!("▸ session {session_id}");
             }
             SessionEvent::PermissionRequested {
                 question_id,
                 actions,
+                ..
             } => {
                 for action in &actions {
                     println!("{}", describe_action(action));

@@ -1371,6 +1371,7 @@ impl Input {
                     initial_prompt: argument.cloned(),
                     initial_attachments,
                     destination,
+                                    acp_harness: None,
                 });
             }
             SlashCommandKind::ForkFrom => {
@@ -1423,6 +1424,7 @@ impl Input {
                     initial_prompt: argument.cloned(),
                     initial_attachments,
                     destination,
+                                    acp_harness: None,
                 });
             }
             SlashCommandKind::ForkAndCompact => {
@@ -1449,6 +1451,7 @@ impl Input {
                     initial_prompt: argument.cloned(),
                     initial_attachments: vec![],
                     destination,
+                                    acp_harness: None,
                 });
             }
             SlashCommandKind::CompactAnd => {

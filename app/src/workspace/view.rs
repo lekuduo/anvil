@@ -1241,6 +1241,16 @@ pub struct Workspace {
     create_auth_secret_modal: Option<ViewHandle<Modal<AuthSecretFtuxView>>>,
 }
 
+/// The harness a conversation was last held with, when one was recorded.
+///
+/// Used only where nothing offered a choice: a copy then continues with the
+/// agent that produced what it copied, rather than with whichever agent
+/// happens to be the default.
+fn harness_conversation_was_held_with(conversation_id: &AIConversationId) -> Option<Harness> {
+    let record = crate::ai::acp_session_store::recall(conversation_id)?;
+    crate::ai::acp_session::harness_from_name(&record.harness)
+}
+
 impl Workspace {
     /// Whether this workspace was opened directly against a shared session, cloud
     /// conversation, or similar deep-linked content.
@@ -25959,13 +25969,15 @@ impl TypedActionView for Workspace {
                 initial_prompt,
                 initial_attachments,
                 destination,
+                acp_harness,
             } => {
+                let harness = acp_harness
+                    .or_else(|| harness_conversation_was_held_with(conversation_id))
+                    .unwrap_or(Harness::Claude);
                 self.fork_ai_conversation(
                     *conversation_id,
                     *fork_from_exchange,
-                    // The action carries no harness yet, so a fork continues
-                    // with the one most likely to be installed.
-                    Harness::Claude,
+                    harness,
                     *summarize_after_fork,
                     summarization_prompt.clone(),
                     initial_prompt.clone(),
@@ -25976,10 +25988,12 @@ impl TypedActionView for Workspace {
             }
             #[cfg(not(target_family = "wasm"))]
             ContinueConversationLocally { conversation_id } => {
+                let harness = harness_conversation_was_held_with(conversation_id)
+                    .unwrap_or(Harness::Claude);
                 self.fork_ai_conversation(
                     *conversation_id,
                     None,
-                    Harness::Claude,
+                    harness,
                     false,
                     None,
                     None,

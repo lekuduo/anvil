@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
     ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest, RequestPermissionRequest,
-    ResumeSessionRequest, SessionId, SessionNotification, TextContent,
+    ResumeSessionRequest, SessionConfigId, SessionConfigKind, SessionConfigOption,
+    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions,
+    SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, TextContent,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, ConnectionTo};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -36,6 +38,9 @@ pub enum SessionEvent {
     PermissionRequested {
         question_id: String,
         actions: Vec<ClientAction>,
+        /// The options as shown. Warp reports a choice by the text the user
+        /// picked, so this is what turns an answer back into a position.
+        option_labels: Vec<String>,
     },
     /// The agent opened its session and named it.
     ///
@@ -44,6 +49,16 @@ pub enum SessionEvent {
     /// in. It arrives before any output, since nothing can be produced until
     /// there is a session to produce it.
     Started { session_id: String },
+    /// The commands the agent answers to, as it last reported them.
+    ///
+    /// Agents own a command vocabulary of their own — `/model`, `/compact`
+    /// and so on — and announce it rather than being asked. Knowing it is
+    /// what lets a command typed in the agent's conversation reach the agent
+    /// instead of the surrounding application, which has commands by the
+    /// same names meaning different things.
+    CommandsAvailable { commands: Vec<AgentCommand> },
+    /// The settings the agent exposes, as it last reported them.
+    SettingsAvailable { settings: Vec<AgentSetting> },
     /// The prompt finished. The agent is idle but the session is still open.
     TurnEnded,
     /// The session ended and no further events will arrive.
@@ -54,11 +69,47 @@ pub enum SessionEvent {
     Closed { error: Option<String> },
 }
 
+/// A setting the agent exposes, with the values it accepts.
+///
+/// Agents choose their own model, reasoning level and permission mode, and
+/// describe the choices rather than being told what they are. Rendering what
+/// the agent reports is what makes a model picker show that agent's models
+/// instead of some other list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSetting {
+    pub id: String,
+    /// What the setting is called, e.g. "Model".
+    pub name: String,
+    pub description: Option<String>,
+    /// What the setting is for, as the agent classified it: "model", "mode",
+    /// "thought_level", "model_config", or whatever else it reports.
+    pub category: String,
+    pub current_value: String,
+    pub choices: Vec<AgentSettingChoice>,
+}
+
+/// One value a setting accepts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSettingChoice {
+    pub value: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// A command the agent answers to, as it described itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentCommand {
+    pub name: String,
+    pub description: String,
+}
+
 /// Something the UI asks of a running session.
 #[derive(Debug)]
 pub enum SessionCommand {
     /// Send a prompt to the agent.
     Prompt(String),
+    /// Change one of the agent's own settings.
+    SetSetting { id: String, value: String },
     /// Answer a dialog raised by [`SessionEvent::PermissionRequested`].
     ///
     /// `chosen_index` is a position in the options as presented. An index the
@@ -171,6 +222,18 @@ async fn run_session(
         .name("anvil")
         .on_receive_notification(
             async move |notification: SessionNotification, _cx| {
+                if let SessionUpdate::AvailableCommandsUpdate(update) = &notification.update {
+                    let _ = update_events.send(SessionEvent::CommandsAvailable {
+                        commands: update
+                            .available_commands
+                            .iter()
+                            .map(|command| AgentCommand {
+                                name: command.name.clone(),
+                                description: command.description.clone(),
+                            })
+                            .collect(),
+                    });
+                }
                 let actions = lock(&update_translator).translate(&notification.update);
                 if !actions.is_empty() {
                     // A send failure means the UI dropped the receiver, which
@@ -197,6 +260,11 @@ async fn run_session(
                 let _ = permission_events.send(SessionEvent::PermissionRequested {
                     question_id: question_id.clone(),
                     actions,
+                    option_labels: request
+                        .options
+                        .iter()
+                        .map(|option| option.name.clone())
+                        .collect(),
                 });
 
                 // The agent is blocked until the user decides, so wait for the
@@ -224,25 +292,31 @@ async fn run_session(
             // Resuming reuses the id the agent already knows; opening a
             // session asks it for a new one. Either way the id is reported so
             // the next run of this program can ask for the same session.
-            let session_id = match resume {
+            let (session_id, config_options) = match resume {
                 Some(session_id) => {
-                    connection
+                    let response = connection
                         .send_request(ResumeSessionRequest::new(
                             SessionId::from(session_id.clone()),
                             cwd,
                         ))
                         .block_task()
                         .await?;
-                    SessionId::from(session_id)
+                    (SessionId::from(session_id), response.config_options)
                 }
                 None => {
-                    connection
+                    let response = connection
                         .send_request(NewSessionRequest::new(cwd))
                         .block_task()
-                        .await?
-                        .session_id
+                        .await?;
+                    (response.session_id, response.config_options)
                 }
             };
+            if let Some(options) = config_options {
+                let settings: Vec<_> = options.iter().filter_map(describe_setting).collect();
+                if !settings.is_empty() {
+                    let _ = started_events.send(SessionEvent::SettingsAvailable { settings });
+                }
+            }
             let _ = started_events.send(SessionEvent::Started {
                 session_id: session_id.to_string(),
             });
@@ -250,11 +324,23 @@ async fn run_session(
             // Prompts arrive one at a time and each runs to completion, since
             // an agent handles one turn per session at a time.
             while let Some(command) = lock_async(&commands).await.recv().await {
-                let SessionCommand::Prompt(prompt) = command else {
+                let prompt = match command {
+                    SessionCommand::Prompt(prompt) => prompt,
+                    SessionCommand::SetSetting { id, value } => {
+                        connection
+                            .send_request(SetSessionConfigOptionRequest::new(
+                                session_id.clone(),
+                                SessionConfigId::from(id),
+                                SessionConfigOptionValue::value_id(value),
+                            ))
+                            .block_task()
+                            .await?;
+                        continue;
+                    }
                     // Answers are consumed by the permission handler. One
                     // arriving here belongs to a dialog that is already
                     // resolved, so there is nothing to apply it to.
-                    continue;
+                    SessionCommand::AnswerPermission { .. } => continue,
                 };
 
                 connection
@@ -317,4 +403,50 @@ fn lock(translator: &Arc<Mutex<Translator>>) -> std::sync::MutexGuard<'_, Transl
 /// where holding a blocking lock across an await would stall the runtime.
 async fn lock_async<T>(value: &Arc<tokio::sync::Mutex<T>>) -> tokio::sync::MutexGuard<'_, T> {
     value.lock().await
+}
+
+/// Describes one of the agent's settings in terms the UI can render.
+///
+/// Only single-choice settings are described: those are the ones a menu can
+/// present, and they cover the model, reasoning level and permission mode a
+/// user would want to change. A setting whose options are grouped is
+/// flattened, since the grouping is presentation the menu does not reproduce.
+fn describe_setting(option: &SessionConfigOption) -> Option<AgentSetting> {
+    let SessionConfigKind::Select(select) = &option.kind else {
+        return None;
+    };
+    let choices = match &select.options {
+        SessionConfigSelectOptions::Ungrouped(options) => options.iter().collect::<Vec<_>>(),
+        SessionConfigSelectOptions::Grouped(groups) => {
+            groups.iter().flat_map(|group| group.options.iter()).collect()
+        }
+        // A shape added by a later protocol revision: there is nothing here
+        // that knows how to present it, so it is left out rather than guessed.
+        _ => return None,
+    };
+
+    Some(AgentSetting {
+        id: option.id.to_string(),
+        name: option.name.clone(),
+        description: option.description.clone(),
+        category: match &option.category {
+            Some(SessionConfigOptionCategory::Model) => "model".to_owned(),
+            Some(SessionConfigOptionCategory::Mode) => "mode".to_owned(),
+            Some(SessionConfigOptionCategory::ModelConfig) => "model_config".to_owned(),
+            Some(SessionConfigOptionCategory::ThoughtLevel) => "thought_level".to_owned(),
+            Some(SessionConfigOptionCategory::Other(other)) => other.clone(),
+            // Uncategorised here as well: a category this build does not know
+            // is one it has no particular place for.
+            Some(_) | None => String::new(),
+        },
+        current_value: select.current_value.to_string(),
+        choices: choices
+            .into_iter()
+            .map(|choice| AgentSettingChoice {
+                value: choice.value.to_string(),
+                name: choice.name.clone(),
+                description: choice.description.clone(),
+            })
+            .collect(),
+    })
 }

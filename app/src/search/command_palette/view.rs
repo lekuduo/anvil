@@ -879,6 +879,7 @@ impl View {
                     initial_prompt: None,
                     initial_attachments: vec![],
                     destination: ForkedConversationDestination::SplitPane,
+                                    acp_harness: None,
                 });
             }
             CommandPaletteItemAction::OpenLaunchConfiguration {

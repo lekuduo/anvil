@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use warp_cli::agent::Harness;
 
 use ::settings::ToggleableSetting;
 use warp_core::execution_mode::AppExecutionMode;
@@ -76,6 +77,8 @@ pub struct ForkAIConversationParams {
     pub summarization_prompt: Option<String>,
     pub initial_prompt: Option<String>,
     pub destination: ForkedConversationDestination,
+    /// Which harness to carry the copy on with, when the caller offered a choice.
+    pub acp_harness: Option<Harness>,
 }
 
 /// DEPRECATED. Global actions are being phased out.
@@ -262,6 +265,7 @@ fn fork_ai_conversation(params: &ForkAIConversationParams, ctx: &mut AppContext)
             initial_prompt: params.initial_prompt.clone(),
             initial_attachments: vec![],
             destination: params.destination,
+            acp_harness: params.acp_harness,
         },
     );
 }

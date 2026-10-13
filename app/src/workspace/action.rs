@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use warp_cli::agent::Harness;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -601,6 +602,10 @@ pub enum WorkspaceAction {
         initial_attachments: Vec<PendingAttachment>,
         /// Where to open the forked conversation.
         destination: ForkedConversationDestination,
+        /// Which harness the copy is carried on with. `None` leaves the choice
+        /// to the fork itself, which continues with the agent the source was
+        /// held by; the paths that offer a choice name one here.
+        acp_harness: Option<Harness>,
     },
     /// Fork an existing AI conversation into a new pane and prefill the input with a local
     /// continuation command (selecting all text).

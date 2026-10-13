@@ -14,6 +14,7 @@ pub(crate) mod queued_prompts_panel;
 #[path = "view/queued_prompts_tests.rs"]
 mod queued_prompts_tests;
 use ai::agent::action::InsertReviewComment;
+use warp_cli::agent::Harness;
 pub use load_ai_conversation::ConversationRestorationInNewPaneType;
 // TODO(advait): if we align on prompt suggestions banner in Input, move code out of inline_banner mod.
 pub(crate) mod init_environment;
@@ -1425,9 +1426,11 @@ pub enum ContextMenuAction {
     CopyConversationText {
         conversation_id: AIConversationId,
     },
-    // Fork a conversation in the blocklist into a new pane.
+    // Fork a conversation in the blocklist into a new pane, continuing with
+    // the named agent.
     ForkAIConversation {
         conversation_id: AIConversationId,
+        acp_harness: Harness,
     },
     /// Opens the sharing dialog for a conversation from the AI block context menu
     OpenConversationShareDialog {
@@ -25930,8 +25933,11 @@ impl TerminalView {
             CopyConversationText { conversation_id } => {
                 self.copy_conversation_text(*conversation_id, ctx);
             }
-            ForkAIConversation { conversation_id } => {
-                self.fork_ai_conversation(*conversation_id, None, ctx);
+            ForkAIConversation {
+                conversation_id,
+                acp_harness,
+            } => {
+                self.fork_ai_conversation(*conversation_id, None, Some(*acp_harness), ctx);
             }
             OpenConversationShareDialog { conversation_id } => {
                 // Set the shareable object and open the sharing dialog via the pane header
@@ -25988,6 +25994,8 @@ impl TerminalView {
                         exchange_id: *exchange_id,
                         fork_from_exact_exchange: false,
                     }),
+                    // Forking from a block keeps the agent that wrote it.
+                    None,
                     ctx,
                 );
             }
@@ -26002,6 +26010,8 @@ impl TerminalView {
                         exchange_id: *exchange_id,
                         fork_from_exact_exchange: true,
                     }),
+                    // Forking from a block keeps the agent that wrote it.
+                    None,
                     ctx,
                 );
             }
@@ -28308,6 +28318,8 @@ impl TypedActionView for TerminalView {
                             initial_prompt: None,
                             initial_attachments: vec![],
                             destination: ForkedConversationDestination::SplitPane,
+                            // Recovering a conversation keeps its own agent.
+                            acp_harness: None,
                         });
                     }
                 }
