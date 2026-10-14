@@ -793,3 +793,28 @@ fn an_empty_prompt_renders_nothing() {
     // Submitting an empty input is a stray keypress, not a question.
     assert!(translator.user_prompt("").is_empty());
 }
+
+#[test]
+fn stamping_marks_each_added_message_with_the_turn() {
+    let mut actions = user_query(&TaskId("task".to_owned()), "hello");
+    for action in &mut actions {
+        stamp_request_id(action, "turn-1");
+    }
+    let Some(client_action::Action::AddMessagesToTask(add)) = &actions[0].action else {
+        panic!("a question is added as a message");
+    };
+    assert!(add.messages.iter().all(|message| message.request_id == "turn-1"));
+}
+
+#[test]
+fn stamping_leaves_an_existing_request_id_alone() {
+    let mut actions = user_query(&TaskId("task".to_owned()), "hello");
+    for action in &mut actions {
+        stamp_request_id(action, "turn-1");
+        stamp_request_id(action, "turn-2");
+    }
+    let Some(client_action::Action::AddMessagesToTask(add)) = &actions[0].action else {
+        panic!("a question is added as a message");
+    };
+    assert!(add.messages.iter().all(|message| message.request_id == "turn-1"));
+}

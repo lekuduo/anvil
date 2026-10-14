@@ -87,6 +87,28 @@ pub fn retarget_action(action: &mut ClientAction, task_id: &TaskId) {
     }
 }
 
+/// Marks the messages an action adds as belonging to the turn `request_id`.
+///
+/// Warp groups a conversation's stored messages into exchanges by request id
+/// when it restores them, so each turn's messages need one of their own; left
+/// unset, every turn after the first folds into one exchange on the next
+/// launch. Messages that already carry an id keep it.
+pub fn stamp_request_id(action: &mut ClientAction, request_id: &str) {
+    let Some(inner) = action.action.as_mut() else {
+        return;
+    };
+    let messages: Vec<&mut Message> = match inner {
+        client_action::Action::AddMessagesToTask(add) => add.messages.iter_mut().collect(),
+        client_action::Action::UpdateTaskMessage(update) => update.message.iter_mut().collect(),
+        _ => Vec::new(),
+    };
+    for message in messages {
+        if message.request_id.is_empty() {
+            message.request_id = request_id.to_owned();
+        }
+    }
+}
+
 /// Builds the action that makes a conversation's task ready for output.
 ///
 /// A conversation starts with an optimistically created root task, which Warp

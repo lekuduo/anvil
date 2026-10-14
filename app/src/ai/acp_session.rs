@@ -340,6 +340,9 @@ pub(crate) struct AcpSessionModel {
     /// How full the agent's context window is — tokens used and the window's
     /// size — once the agent has reported it.
     context_usage: Option<(u64, u64)>,
+    /// The id the current turn's messages are stored under. Warp splits a
+    /// restored conversation into exchanges by it.
+    turn_request_id: String,
     /// What the agent says it answers to. An agent owns its own commands and
     /// settings — its models are not Warp's models — so what a menu offers in
     /// this conversation comes from here rather than from Warp's own lists.
@@ -427,6 +430,7 @@ impl AcpSessionModel {
             turn_open: pending.exchange_open,
             queued_prompts: VecDeque::new(),
             context_usage: None,
+            turn_request_id: uuid::Uuid::new_v4().to_string(),
             commands: Vec::new(),
             settings: Vec::new(),
             harness: pending.harness,
@@ -549,6 +553,7 @@ impl AcpSessionModel {
         // A fresh stream per turn: reusing one would append this turn's output
         // to the exchange the previous turn already closed.
         self.stream_id = ResponseStreamId::for_acp_session();
+        self.turn_request_id = uuid::Uuid::new_v4().to_string();
         let conversation_id = self.conversation_id;
         // Read the task now for the same reason output does: a conversation
         // restored into a pane renumbers the task this session started with.
@@ -1003,6 +1008,7 @@ impl AcpSessionModel {
         let mut actions = actions;
         for action in &mut actions {
             acp_bridge::retarget_action(action, &task_id);
+            acp_bridge::stamp_request_id(action, &self.turn_request_id);
         }
 
         let result = BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {

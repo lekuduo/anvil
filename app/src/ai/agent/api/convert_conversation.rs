@@ -350,9 +350,17 @@ impl ConvertToExchanges for &api::Task {
                 Some(api_message.request_id.clone())
             };
 
+            // Messages written without a request id — by an agent running on
+            // this machine, which has no server to issue one — still start a
+            // new exchange at each question. Without this every turn after the
+            // first would fold into one exchange and lose its question.
+            let starts_unlabelled_turn = message_request_id.is_none()
+                && current_request_id.is_none()
+                && matches!(message, api::message::Message::UserQuery(_));
+
             // Create exchange if request_id changed and we have accumulated messages
-            if message_request_id != current_request_id
-                && current_request_id.is_some()
+            if ((message_request_id != current_request_id && current_request_id.is_some())
+                || starts_unlabelled_turn)
                 && (!current_inputs.is_empty() || !current_outputs.is_empty())
             {
                 let is_output_tool_call_canceled = current_inputs
