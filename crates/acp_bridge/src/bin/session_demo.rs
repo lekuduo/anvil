@@ -53,7 +53,10 @@ fn main() -> anyhow::Result<()> {
     let Some(first) = prompts.next() else {
         anyhow::bail!("give at least one prompt to send");
     };
-    session.send(SessionCommand::Prompt(first))?;
+    session.send(SessionCommand::Prompt {
+        text: first,
+        attachments: Vec::new(),
+    })?;
 
     // The session runs on its own runtime, so this thread only has to drain
     // events — exactly what the UI thread will do.
@@ -78,6 +81,9 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
             }
+            SessionEvent::UsageUpdated { used, size } => {
+                eprintln!("▸ context {used}/{size}");
+            }
             SessionEvent::Started { session_id } => {
                 eprintln!("▸ session {session_id}");
             }
@@ -100,7 +106,10 @@ fn main() -> anyhow::Result<()> {
                 match prompts.next() {
                     // Sending the next prompt on the same session is what
                     // shows whether the agent carries context between turns.
-                    Some(next) => session.send(SessionCommand::Prompt(next))?,
+                    Some(next) => session.send(SessionCommand::Prompt {
+                        text: next,
+                        attachments: Vec::new(),
+                    })?,
                     None => break,
                 }
             }

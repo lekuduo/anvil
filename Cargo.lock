@@ -29,6 +29,7 @@ dependencies = [
  "serde_json",
  "shell-words",
  "tokio",
+ "url",
  "uuid",
  "warp_multi_agent_api",
 ]

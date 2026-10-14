@@ -13,7 +13,9 @@
 use std::collections::{HashMap, VecDeque};
 
 use acp_bridge::TaskId;
-use acp_bridge::session::{AgentCommand, AgentSetting, Session, SessionCommand, SessionEvent};
+use acp_bridge::session::{
+    AgentCommand, AgentSetting, PromptAttachment, Session, SessionCommand, SessionEvent,
+};
 use ai::agent::action_result::AskUserQuestionAnswerItem;
 use ai::skills::SkillPathOrigin;
 use ai_types::AIConversationId;
@@ -301,6 +303,15 @@ pub(crate) struct PendingSession {
     cwd: std::path::PathBuf,
 }
 
+/// A question waiting for the agent to finish its current turn.
+struct QueuedPrompt {
+    /// What the agent receives.
+    text: String,
+    /// What the conversation shows as the question.
+    shown: String,
+    attachments: Vec<PromptAttachment>,
+}
+
 /// One agent session, bound to the conversation it renders into.
 pub(crate) struct AcpSessionModel {
     session: Session,
@@ -324,9 +335,11 @@ pub(crate) struct AcpSessionModel {
     pending_questions: HashMap<String, PendingQuestion>,
     /// Whether an exchange is open for a turn that has not reported its end.
     turn_open: bool,
-    /// Questions asked while a turn was running, sent as turns end, each with
-    /// the text the conversation shows for it.
-    queued_prompts: VecDeque<(String, String)>,
+    /// Questions asked while a turn was running, sent as turns end.
+    queued_prompts: VecDeque<QueuedPrompt>,
+    /// How full the agent's context window is — tokens used and the window's
+    /// size — once the agent has reported it.
+    context_usage: Option<(u64, u64)>,
     /// What the agent says it answers to. An agent owns its own commands and
     /// settings — its models are not Warp's models — so what a menu offers in
     /// this conversation comes from here rather than from Warp's own lists.
@@ -413,6 +426,7 @@ impl AcpSessionModel {
             pending_questions: HashMap::new(),
             turn_open: pending.exchange_open,
             queued_prompts: VecDeque::new(),
+            context_usage: None,
             commands: Vec::new(),
             settings: Vec::new(),
             harness: pending.harness,
@@ -441,6 +455,39 @@ impl AcpSessionModel {
         self.prompt_shown_as(text.clone(), text, ctx);
     }
 
+    /// Sends a prompt with images or files attached.
+    ///
+    /// The conversation lists what was attached under the question, since the
+    /// attachments themselves are not part of the text it shows.
+    pub(crate) fn prompt_with_attachments(
+        &mut self,
+        text: String,
+        attachments: Vec<PromptAttachment>,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let shown = if attachments.is_empty() {
+            text.clone()
+        } else {
+            let names: Vec<&str> = attachments
+                .iter()
+                .map(|attachment| match attachment {
+                    PromptAttachment::Image { name, .. } | PromptAttachment::File { name, .. } => {
+                        name.as_str()
+                    }
+                })
+                .collect();
+            format!("{text}\n\nAttached: {}", names.join(", "))
+        };
+        self.queue_or_start(
+            QueuedPrompt {
+                text,
+                shown,
+                attachments,
+            },
+            ctx,
+        );
+    }
+
     /// Sends `text` to the agent while the conversation shows `shown` as the
     /// question.
     ///
@@ -453,18 +500,37 @@ impl AcpSessionModel {
         shown: String,
         ctx: &mut ModelContext<Self>,
     ) {
-        if self.turn_open {
-            self.queued_prompts.push_back((text, shown));
-            return;
-        }
-        self.start_turn(text, shown, ctx);
+        self.queue_or_start(
+            QueuedPrompt {
+                text,
+                shown,
+                attachments: Vec::new(),
+            },
+            ctx,
+        );
     }
 
-    /// Opens an exchange showing `shown` and sends `text` to the agent.
-    fn start_turn(&mut self, text: String, shown: String, ctx: &mut ModelContext<Self>) {
-        log::info!("acp prompt: {shown:?}");
+    fn queue_or_start(&mut self, prompt: QueuedPrompt, ctx: &mut ModelContext<Self>) {
+        if self.turn_open {
+            self.queued_prompts.push_back(prompt);
+            return;
+        }
+        self.start_turn(prompt, ctx);
+    }
+
+    /// Opens an exchange showing the question and sends it to the agent.
+    fn start_turn(&mut self, prompt: QueuedPrompt, ctx: &mut ModelContext<Self>) {
+        let QueuedPrompt {
+            text,
+            shown,
+            attachments,
+        } = prompt;
+        log::info!("acp prompt: {shown:?} with {} attachments", attachments.len());
         self.open_turn(Some(shown), ctx);
-        if let Err(error) = self.session.send(SessionCommand::Prompt(text)) {
+        if let Err(error) = self
+            .session
+            .send(SessionCommand::Prompt { text, attachments })
+        {
             log::warn!("could not send a prompt to the agent session: {error}");
         }
     }
@@ -472,10 +538,10 @@ impl AcpSessionModel {
     /// Starts the next queued question, if the user asked one while the agent
     /// was busy.
     fn start_next_queued_turn(&mut self, ctx: &mut ModelContext<Self>) {
-        let Some((text, shown)) = self.queued_prompts.pop_front() else {
+        let Some(prompt) = self.queued_prompts.pop_front() else {
             return;
         };
-        self.start_turn(text, shown, ctx);
+        self.start_turn(prompt, ctx);
     }
 
     /// Starts an exchange for the turn that is about to run.
@@ -631,7 +697,11 @@ impl AcpSessionModel {
         if self.turn_open {
             // A card in the middle of the agent's answer would sit among its
             // output and be easy to miss, so this waits like a question would.
-            self.queued_prompts.push_back((typed.clone(), typed));
+            self.queued_prompts.push_back(QueuedPrompt {
+                text: typed.clone(),
+                shown: typed,
+                attachments: Vec::new(),
+            });
             return true;
         }
 
@@ -760,6 +830,21 @@ impl AcpSessionModel {
         });
     }
 
+    /// Whether the user turned on automatic approval for this conversation,
+    /// with the same footer toggle that does so for Warp's own agent.
+    fn approves_automatically(&self, ctx: &ModelContext<Self>) -> bool {
+        BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&self.conversation_id)
+            .is_some_and(|conversation| conversation.autoexecute_any_action())
+    }
+
+    /// The share of the agent's context window in use, from 0 to 1, once the
+    /// agent has reported it.
+    pub(crate) fn context_window_usage(&self) -> Option<f32> {
+        let (used, size) = self.context_usage?;
+        (size > 0).then(|| (used as f32 / size as f32).clamp(0., 1.))
+    }
+
     /// The name of the model the agent is using, as the agent calls it.
     pub(crate) fn current_model_name(&self) -> Option<String> {
         let setting = self.settings_in("model").next()?;
@@ -834,8 +919,24 @@ impl AcpSessionModel {
                 question_id,
                 actions,
                 option_labels,
+                allow_once_index,
             } => {
                 log::info!("acp session asked for permission: {question_id}");
+                // With automatic approval on, the user has already said yes to
+                // whatever comes next. The action itself is on screen as the
+                // agent reported it, so only the question is skipped.
+                if let Some(chosen_index) = allow_once_index
+                    && self.approves_automatically(ctx)
+                {
+                    log::info!("acp permission {question_id} approved automatically");
+                    if let Err(error) = self.session.send(SessionCommand::AnswerPermission {
+                        question_id,
+                        chosen_index,
+                    }) {
+                        log::warn!("could not answer the agent's permission request: {error}");
+                    }
+                    return;
+                }
                 // Render the dialog first so the user can see what they are
                 // being asked before the answer is expected.
                 self.apply_actions(actions, ctx);
@@ -844,6 +945,10 @@ impl AcpSessionModel {
                     PendingQuestion::Permission { option_labels },
                 );
                 self.make_answerable(&question_id, ctx);
+            }
+            SessionEvent::UsageUpdated { used, size } => {
+                self.context_usage = Some((used, size));
+                self.announce_change(ctx);
             }
             SessionEvent::CommandsAvailable { commands } => {
                 self.commands = commands;

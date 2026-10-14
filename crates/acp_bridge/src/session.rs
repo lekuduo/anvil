@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest, RequestPermissionRequest,
+    ContentBlock, ImageContent, InitializeRequest, NewSessionRequest, PermissionOptionKind,
+    PromptRequest, RequestPermissionRequest, ResourceLink,
     ResumeSessionRequest, SessionConfigId, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions,
     SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, TextContent,
@@ -41,7 +42,14 @@ pub enum SessionEvent {
         /// The options as shown. Warp reports a choice by the text the user
         /// picked, so this is what turns an answer back into a position.
         option_labels: Vec<String>,
+        /// The option that lets this one action go ahead, if the agent
+        /// offered one. Approving automatically picks this rather than an
+        /// option that would allow every later action too: turning automatic
+        /// approval off again should leave the agent asking.
+        allow_once_index: Option<usize>,
     },
+    /// How full the agent's context window is, as it last reported.
+    UsageUpdated { used: u64, size: u64 },
     /// The agent opened its session and named it.
     ///
     /// The id belongs to the agent's own storage, and naming it again in a
@@ -103,11 +111,33 @@ pub struct AgentCommand {
     pub description: String,
 }
 
+/// Something attached to a prompt.
+#[derive(Debug, Clone)]
+pub enum PromptAttachment {
+    /// An image held in memory, such as a pasted screenshot.
+    Image {
+        name: String,
+        /// Base64-encoded image data.
+        data: String,
+        mime_type: String,
+    },
+    /// A file on this machine. The agent runs here too, so it is given the
+    /// path to read rather than a copy of the contents.
+    File {
+        name: String,
+        path: std::path::PathBuf,
+        mime_type: Option<String>,
+    },
+}
+
 /// Something the UI asks of a running session.
 #[derive(Debug)]
 pub enum SessionCommand {
     /// Send a prompt to the agent.
-    Prompt(String),
+    Prompt {
+        text: String,
+        attachments: Vec<PromptAttachment>,
+    },
     /// Change one of the agent's own settings.
     SetSetting { id: String, value: String },
     /// Answer a dialog raised by [`SessionEvent::PermissionRequested`].
@@ -222,6 +252,12 @@ async fn run_session(
         .name("anvil")
         .on_receive_notification(
             async move |notification: SessionNotification, _cx| {
+                if let SessionUpdate::UsageUpdate(usage) = &notification.update {
+                    let _ = update_events.send(SessionEvent::UsageUpdated {
+                        used: usage.used,
+                        size: usage.size,
+                    });
+                }
                 if let SessionUpdate::AvailableCommandsUpdate(update) = &notification.update {
                     let _ = update_events.send(SessionEvent::CommandsAvailable {
                         commands: update
@@ -265,6 +301,10 @@ async fn run_session(
                         .iter()
                         .map(|option| option.name.clone())
                         .collect(),
+                    allow_once_index: request
+                        .options
+                        .iter()
+                        .position(|option| option.kind == PermissionOptionKind::AllowOnce),
                 });
 
                 // The agent is blocked until the user decides, so wait for the
@@ -285,10 +325,11 @@ async fn run_session(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(agent, |connection: ConnectionTo<Agent>| async move {
-            connection
+            let initialized = connection
                 .send_request(InitializeRequest::new(ProtocolVersion::V1))
                 .block_task()
                 .await?;
+            let accepts_images = initialized.agent_capabilities.prompt_capabilities.image;
             // Resuming reuses the id the agent already knows; opening a
             // session asks it for a new one. Either way the id is reported so
             // the next run of this program can ask for the same session.
@@ -324,8 +365,8 @@ async fn run_session(
             // Prompts arrive one at a time and each runs to completion, since
             // an agent handles one turn per session at a time.
             while let Some(command) = lock_async(&commands).await.recv().await {
-                let prompt = match command {
-                    SessionCommand::Prompt(prompt) => prompt,
+                let (text, attachments) = match command {
+                    SessionCommand::Prompt { text, attachments } => (text, attachments),
                     SessionCommand::SetSetting { id, value } => {
                         connection
                             .send_request(SetSessionConfigOptionRequest::new(
@@ -346,7 +387,7 @@ async fn run_session(
                 connection
                     .send_request(PromptRequest::new(
                         session_id.clone(),
-                        vec![ContentBlock::Text(TextContent::new(prompt))],
+                        prompt_blocks(text, attachments, accepts_images),
                     ))
                     .block_task()
                     .await?;
@@ -362,6 +403,48 @@ async fn run_session(
     let _ = events.send(SessionEvent::Closed {
         error: outcome.err().map(|error| error.to_string()),
     });
+}
+
+/// The content of a prompt: the text, then each attachment.
+///
+/// Every agent accepts links to files, so a file is sent as one. An image is
+/// sent as an image only to an agent that said it reads them; any other agent
+/// is told one was left out, so it does not answer as if it had seen it.
+pub fn prompt_blocks(
+    text: String,
+    attachments: Vec<PromptAttachment>,
+    accepts_images: bool,
+) -> Vec<ContentBlock> {
+    let mut blocks = vec![ContentBlock::Text(TextContent::new(text))];
+    for attachment in attachments {
+        match attachment {
+            PromptAttachment::Image {
+                data, mime_type, ..
+            } if accepts_images => {
+                blocks.push(ContentBlock::Image(ImageContent::new(data, mime_type)));
+            }
+            PromptAttachment::Image { name, .. } => {
+                blocks.push(ContentBlock::Text(TextContent::new(format!(
+                    "(An image, {name}, was attached but this agent does not accept images.)"
+                ))));
+            }
+            PromptAttachment::File {
+                name,
+                path,
+                mime_type,
+            } => {
+                // A path with spaces or non-ASCII names has to be escaped to be
+                // a URI at all; a relative one cannot be, so it is sent as is.
+                let uri = url::Url::from_file_path(&path)
+                    .map(|url| url.to_string())
+                    .unwrap_or_else(|()| format!("file://{}", path.display()));
+                blocks.push(ContentBlock::ResourceLink(
+                    ResourceLink::new(name, uri).mime_type(mime_type),
+                ));
+            }
+        }
+    }
+    blocks
 }
 
 /// Waits for the answer to a specific dialog.

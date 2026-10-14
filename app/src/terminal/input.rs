@@ -6441,6 +6441,20 @@ impl Input {
         }
     }
 
+    /// Whether the conversation this input addresses is held by a local
+    /// agent — running now, or recorded and resumed on the next question.
+    fn is_held_by_local_agent(&self, app: &AppContext) -> bool {
+        self.agent_view_controller.as_ref(app).is_active()
+            && self
+                .ai_context_model
+                .as_ref(app)
+                .selected_conversation_id(app)
+                .is_some_and(|conversation_id| {
+                    crate::ai::acp_sessions::AcpSessions::as_ref(app).contains(&conversation_id)
+                        || crate::ai::acp_session_store::is_recorded(&conversation_id)
+                })
+    }
+
     pub fn update_image_context_options(&mut self, ctx: &mut ViewContext<Self>) {
         let ai_input_model = self.ai_input_model.as_ref(ctx);
 
@@ -6448,7 +6462,11 @@ impl Input {
 
         let scope =
             ResolvedTeamScope::from_scope(&UserWorkspaces::as_ref(ctx).team_context_for_view(ctx));
-        let vision_supported = llm_prefs.vision_supported(&scope, ctx, Some(self.terminal_view_id));
+        // A conversation held by a local agent is answered by that agent, not
+        // by the Warp model the preference names. Whether it reads images is
+        // the agent's to say, and one that does not is told what was left out.
+        let vision_supported = self.is_held_by_local_agent(ctx)
+            || llm_prefs.vision_supported(&scope, ctx, Some(self.terminal_view_id));
 
         let num_images_attached = self.ai_context_model.as_ref(ctx).pending_images().len();
 
@@ -11843,8 +11861,12 @@ impl Input {
         // Read from app clipboard
         let content = ctx.clipboard().read();
 
-        // If AI is disabled, attachment isn't possible
-        if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) {
+        // If AI is disabled, attachment isn't possible. Warp's switch is about
+        // Warp's own agent; a conversation held by a local agent takes
+        // attachments either way.
+        if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx)
+            && !self.is_held_by_local_agent(ctx)
+        {
             self.insert_clipboard_text_content(ctx, content);
             return;
         }
@@ -11954,6 +11976,10 @@ impl Input {
         clipboard_content: ClipboardContent,
         ctx: &mut ViewContext<Self>,
     ) -> usize {
+        // Whether images are accepted depends on who holds the conversation,
+        // which can change after these options were last worked out — an
+        // agent attached to a restored conversation, for one.
+        self.update_image_context_options(ctx);
         if self.check_image_limits_for_paste(1, ctx) == 0 {
             return 0;
         }
@@ -15287,13 +15313,40 @@ impl Input {
         };
 
         let prompt = self.editor.as_ref(ctx).buffer_text(ctx).trim().to_owned();
+        let has_attachments = !self
+            .ai_context_model
+            .as_ref(ctx)
+            .pending_attachments()
+            .is_empty();
         // An empty submission is a stray keypress rather than a question, and
         // sending it would start a turn the agent has nothing to answer.
-        if prompt.is_empty() {
+        if prompt.is_empty() && !has_attachments {
             return false;
         }
 
-        session.update(ctx, |session, ctx| session.prompt(prompt, ctx));
+        // The agent runs on this machine, so files are passed by path and
+        // images, which may exist only in memory, by content.
+        let attachments = self
+            .ai_context_model
+            .update(ctx, |context_model, ctx| context_model.take_pending_attachments(ctx))
+            .into_iter()
+            .map(|attachment| match attachment {
+                PendingAttachment::Image(image) => acp_bridge::session::PromptAttachment::Image {
+                    name: image.file_name,
+                    data: image.data,
+                    mime_type: image.mime_type,
+                },
+                PendingAttachment::File(file) => acp_bridge::session::PromptAttachment::File {
+                    name: file.file_name,
+                    path: file.file_path,
+                    mime_type: Some(file.mime_type),
+                },
+            })
+            .collect();
+
+        session.update(ctx, |session, ctx| {
+            session.prompt_with_attachments(prompt, attachments, ctx)
+        });
 
         // The question is now in the conversation, so leaving it in the input
         // would invite sending it twice.

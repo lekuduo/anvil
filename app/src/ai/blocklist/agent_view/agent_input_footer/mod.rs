@@ -491,7 +491,9 @@ impl AgentInputFooter {
                 let crate::ai::acp_sessions::AcpSessionsEvent::Changed { conversation_id } =
                     event;
                 if me.active_acp_conversation(ctx) == Some(*conversation_id) {
+                    me.sync_fast_forward_button(ctx);
                     me.update_acp_model_button(ctx);
+                    me.update_context_window_button(ctx);
                     ctx.notify();
                 }
             },
@@ -2226,6 +2228,15 @@ impl AgentInputFooter {
             .current_model_name()
     }
 
+    /// The share of the agent's context window in use, if it has reported it.
+    fn acp_context_window_usage(&self, app: &AppContext) -> Option<f32> {
+        let conversation_id = self.active_acp_conversation(app)?;
+        crate::ai::acp_sessions::AcpSessions::as_ref(app)
+            .get(&conversation_id)?
+            .as_ref(app)
+            .context_window_usage()
+    }
+
     fn update_acp_model_button(&mut self, ctx: &mut ViewContext<Self>) {
         let Some(conversation_id) = self.active_acp_conversation(ctx) else {
             return;
@@ -2248,6 +2259,19 @@ impl AgentInputFooter {
     }
 
     fn update_context_window_button(&mut self, ctx: &mut ViewContext<Self>) {
+        // Warp works its figure out from its own agent's responses, which an
+        // agent running here does not produce, so the agent's report is used.
+        if self.active_acp_conversation(ctx).is_some() {
+            if let Some(usage) = self.acp_context_window_usage(ctx) {
+                let icon = icon_for_context_window_usage(usage);
+                let remaining_pct = ((1.0 - usage) * 100.0).round() as i32;
+                self.context_window_button.update(ctx, |button, ctx| {
+                    button.set_icon(Some(icon), ctx);
+                    button.set_tooltip(Some(format!("{remaining_pct}% context remaining")), ctx);
+                });
+            }
+            return;
+        }
         if let Some(conversation) =
             BlocklistAIHistoryModel::as_ref(ctx).active_conversation(self.terminal_view_id)
         {
@@ -2379,10 +2403,12 @@ impl AgentInputFooter {
             return None;
         }
 
-        // A local agent picks its own model, counts its own context and asks
-        // its own permissions, and none of Warp's hosted services stand behind
-        // it. The items below would show Warp's figures or act on Warp's
-        // agent, so in its conversation they are left out.
+        // A local agent picks its own model and counts its own context, and
+        // none of Warp's hosted services stand behind it. Its model and
+        // context come from what the agent reports; items that would show
+        // Warp's billing or hand the conversation to Warp's servers are left
+        // out. Attachments and automatic approval work as they do for Warp's
+        // agent, so those stay.
         if self.active_acp_conversation(app).is_some() {
             match item {
                 AgentToolbarItemKind::ModelSelector => {
@@ -2390,12 +2416,17 @@ impl AgentInputFooter {
                         .acp_model_name(app)
                         .map(|_| ChildView::new(&self.acp_model_button).finish());
                 }
-                AgentToolbarItemKind::ContextWindowUsage
-                | AgentToolbarItemKind::UsageSummary
+                AgentToolbarItemKind::ContextWindowUsage => {
+                    return self
+                        .acp_context_window_usage(app)
+                        .map(|_| ChildView::new(&self.context_window_button).finish());
+                }
+                AgentToolbarItemKind::FastForwardToggle => {
+                    return Some(ChildView::new(&self.fast_forward_button).finish());
+                }
+                AgentToolbarItemKind::UsageSummary
                 | AgentToolbarItemKind::ShareSession
-                | AgentToolbarItemKind::FastForwardToggle
-                | AgentToolbarItemKind::HandoffToCloud
-                | AgentToolbarItemKind::FileAttach => return None,
+                | AgentToolbarItemKind::HandoffToCloud => return None,
                 _ => {}
             }
         }
@@ -2622,7 +2653,19 @@ impl View for AgentInputFooter {
 
         let session_settings = SessionSettings::as_ref(app);
         let left_items = session_settings.agent_footer_chip_selection.left_items();
-        let right_items = session_settings.agent_footer_chip_selection.right_items();
+        let mut right_items = session_settings.agent_footer_chip_selection.right_items();
+        // Warp leaves automatic approval out of its default footer and behind
+        // a flag. A local agent stops for permission far more often, so its
+        // conversation shows the toggle next to the model.
+        if self.active_acp_conversation(app).is_some()
+            && !right_items.contains(&AgentToolbarItemKind::FastForwardToggle)
+        {
+            let at = right_items
+                .iter()
+                .position(|item| *item == AgentToolbarItemKind::ModelSelector)
+                .unwrap_or(right_items.len());
+            right_items.insert(at, AgentToolbarItemKind::FastForwardToggle);
+        }
 
         let mut left_buttons = Wrap::row()
             .with_main_axis_size(MainAxisSize::Min)
