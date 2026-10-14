@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 
 use ai_types::AIConversationId;
-use warpui::{Entity, ModelHandle, SingletonEntity};
+use warpui::{Entity, ModelContext, ModelHandle, SingletonEntity};
 
 use crate::ai::acp_session::AcpSessionModel;
 
@@ -31,8 +31,21 @@ impl AcpSessions {
         &mut self,
         conversation_id: AIConversationId,
         session: ModelHandle<AcpSessionModel>,
+        ctx: &mut ModelContext<Self>,
     ) {
         self.sessions.insert(conversation_id, session);
+        self.changed(conversation_id, ctx);
+    }
+
+    /// Tells whoever shows a session's state that `conversation_id`'s agent
+    /// started or changed a setting. A session can start after the views that
+    /// show it, so they listen here rather than to the session itself.
+    pub(crate) fn changed(
+        &mut self,
+        conversation_id: AIConversationId,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        ctx.emit(AcpSessionsEvent::Changed { conversation_id });
     }
 
     /// The session rendering into `conversation_id`, if one is running.
@@ -49,8 +62,14 @@ impl AcpSessions {
     }
 }
 
+/// What changed about the sessions running here.
+pub(crate) enum AcpSessionsEvent {
+    /// The agent rendering into `conversation_id` started or changed a setting.
+    Changed { conversation_id: AIConversationId },
+}
+
 impl Entity for AcpSessions {
-    type Event = ();
+    type Event = AcpSessionsEvent;
 }
 
 impl SingletonEntity for AcpSessions {}

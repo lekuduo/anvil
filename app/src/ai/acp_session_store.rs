@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex};
 
 use ai_types::AIConversationId;
 use serde::{Deserialize, Serialize};
@@ -37,8 +38,18 @@ fn store_path() -> PathBuf {
     warp_core::paths::data_dir().join("acp_sessions.json")
 }
 
+/// The records as last read or written. Views ask whether a conversation is
+/// held by an agent every time they draw, which is too often to read a file.
+static RECORDS: LazyLock<Mutex<Option<HashMap<String, AcpSessionRecord>>>> =
+    LazyLock::new(|| Mutex::new(None));
+
 /// Every recorded session, by the conversation it was held in.
 fn read_all() -> HashMap<String, AcpSessionRecord> {
+    let mut cached = RECORDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cached.get_or_insert_with(read_file).clone()
+}
+
+fn read_file() -> HashMap<String, AcpSessionRecord> {
     let path = store_path();
     let Ok(contents) = std::fs::read_to_string(&path) else {
         // No file yet is the ordinary state on a first run, not a failure.
@@ -57,6 +68,7 @@ fn read_all() -> HashMap<String, AcpSessionRecord> {
 }
 
 fn write_all(records: &HashMap<String, AcpSessionRecord>) {
+    *RECORDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(records.clone());
     let path = store_path();
     if let Some(parent) = path.parent()
         && let Err(error) = std::fs::create_dir_all(parent)
@@ -84,6 +96,16 @@ pub(crate) fn remember(conversation_id: AIConversationId, record: AcpSessionReco
 /// The session `conversation_id` was last held with, if one was recorded.
 pub(crate) fn recall(conversation_id: &AIConversationId) -> Option<AcpSessionRecord> {
     read_all().remove(&conversation_id.to_string())
+}
+
+/// Whether `conversation_id` was held with an agent session, whether or not
+/// that agent is running now.
+pub(crate) fn is_recorded(conversation_id: &AIConversationId) -> bool {
+    RECORDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_or_insert_with(read_file)
+        .contains_key(&conversation_id.to_string())
 }
 
 /// Drops the record for `conversation_id`.

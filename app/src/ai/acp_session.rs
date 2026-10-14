@@ -324,8 +324,9 @@ pub(crate) struct AcpSessionModel {
     pending_questions: HashMap<String, PendingQuestion>,
     /// Whether an exchange is open for a turn that has not reported its end.
     turn_open: bool,
-    /// Questions asked while a turn was running, sent as turns end.
-    queued_prompts: VecDeque<String>,
+    /// Questions asked while a turn was running, sent as turns end, each with
+    /// the text the conversation shows for it.
+    queued_prompts: VecDeque<(String, String)>,
     /// What the agent says it answers to. An agent owns its own commands and
     /// settings — its models are not Warp's models — so what a menu offers in
     /// this conversation comes from here rather than from Warp's own lists.
@@ -437,17 +438,32 @@ impl AcpSessionModel {
         // now would leave the running turn's output with nowhere to go, and
         // the end of that turn would close the exchange this question was
         // waiting to be answered in.
-        if self.turn_open {
-            self.queued_prompts.push_back(text);
-            return;
-        }
-        self.start_turn(text, ctx);
+        self.prompt_shown_as(text.clone(), text, ctx);
     }
 
-    /// Opens an exchange for `text` and sends it to the agent.
-    fn start_turn(&mut self, text: String, ctx: &mut ModelContext<Self>) {
-        log::info!("acp prompt: {text:?}");
-        self.open_turn(Some(text.clone()), ctx);
+    /// Sends `text` to the agent while the conversation shows `shown` as the
+    /// question.
+    ///
+    /// A fork hands its new agent the whole conversation so far, which is
+    /// already on screen above; repeating it as one message would bury the
+    /// conversation under a copy of itself.
+    pub(crate) fn prompt_shown_as(
+        &mut self,
+        text: String,
+        shown: String,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        if self.turn_open {
+            self.queued_prompts.push_back((text, shown));
+            return;
+        }
+        self.start_turn(text, shown, ctx);
+    }
+
+    /// Opens an exchange showing `shown` and sends `text` to the agent.
+    fn start_turn(&mut self, text: String, shown: String, ctx: &mut ModelContext<Self>) {
+        log::info!("acp prompt: {shown:?}");
+        self.open_turn(Some(shown), ctx);
         if let Err(error) = self.session.send(SessionCommand::Prompt(text)) {
             log::warn!("could not send a prompt to the agent session: {error}");
         }
@@ -456,10 +472,10 @@ impl AcpSessionModel {
     /// Starts the next queued question, if the user asked one while the agent
     /// was busy.
     fn start_next_queued_turn(&mut self, ctx: &mut ModelContext<Self>) {
-        let Some(text) = self.queued_prompts.pop_front() else {
+        let Some((text, shown)) = self.queued_prompts.pop_front() else {
             return;
         };
-        self.start_turn(text, ctx);
+        self.start_turn(text, shown, ctx);
     }
 
     /// Starts an exchange for the turn that is about to run.
@@ -582,7 +598,7 @@ impl AcpSessionModel {
                         .find(|(_, _, shown)| *shown == label)
                         .map(|(value, name, _)| (value.clone(), name.clone()))
                 }) {
-                    self.set_setting(setting_id, value);
+                    self.set_setting(setting_id, value, ctx);
                     let task_id = self.current_task_id(ctx);
                     if let Some(task_id) = task_id {
                         let actions = acp_bridge::status_message(
@@ -615,7 +631,7 @@ impl AcpSessionModel {
         if self.turn_open {
             // A card in the middle of the agent's answer would sit among its
             // output and be easy to miss, so this waits like a question would.
-            self.queued_prompts.push_back(typed);
+            self.queued_prompts.push_back((typed.clone(), typed));
             return true;
         }
 
@@ -723,7 +739,7 @@ impl AcpSessionModel {
     }
 
     /// Changes one of the agent's settings.
-    pub(crate) fn set_setting(&mut self, id: String, value: String) {
+    pub(crate) fn set_setting(&mut self, id: String, value: String, ctx: &mut ModelContext<Self>) {
         // Kept locally as well so the menu shows the new value without waiting
         // for the agent to report the change back.
         if let Some(setting) = self.settings.iter_mut().find(|setting| setting.id == id) {
@@ -732,6 +748,29 @@ impl AcpSessionModel {
         if let Err(error) = self.session.send(SessionCommand::SetSetting { id, value }) {
             log::warn!("could not change the agent's setting: {error}");
         }
+        self.announce_change(ctx);
+    }
+
+    /// Lets views showing this agent's state, such as the footer's model chip,
+    /// catch up with it.
+    fn announce_change(&self, ctx: &mut ModelContext<Self>) {
+        let conversation_id = self.conversation_id;
+        crate::ai::acp_sessions::AcpSessions::handle(ctx).update(ctx, |sessions, ctx| {
+            sessions.changed(conversation_id, ctx);
+        });
+    }
+
+    /// The name of the model the agent is using, as the agent calls it.
+    pub(crate) fn current_model_name(&self) -> Option<String> {
+        let setting = self.settings_in("model").next()?;
+        Some(
+            setting
+                .choices
+                .iter()
+                .find(|choice| choice.value == setting.current_value)
+                .map(|choice| choice.name.clone())
+                .unwrap_or_else(|| setting.current_value.clone()),
+        )
     }
 
     /// Records the session so a later run of Warp can continue it.
@@ -811,6 +850,7 @@ impl AcpSessionModel {
             }
             SessionEvent::SettingsAvailable { settings } => {
                 self.settings = settings;
+                self.announce_change(ctx);
             }
             SessionEvent::Started { session_id } => {
                 log::info!("acp session started: {session_id}");

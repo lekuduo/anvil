@@ -249,6 +249,11 @@ pub struct AgentInputFooter {
     // `Workspace::start_local_to_cloud_handoff`.
     handoff_to_cloud_button: ViewHandle<ActionButton>,
 
+    /// The model the local agent holding this conversation is using, in
+    /// place of Warp's own model picker: that one lists Warp's models, which
+    /// mean nothing to the agent. Clicking it opens the agent's `/model`.
+    acp_model_button: ViewHandle<ActionButton>,
+
     // CLI agent voice input state (self-contained, bypasses editor voice flow).
     #[cfg(feature = "voice_input")]
     cli_voice_input_lifecycle: VoiceInputLifecycle,
@@ -469,6 +474,28 @@ impl AgentInputFooter {
                     ctx.dispatch_typed_action(AgentInputFooterAction::HandoffChipClicked);
                 })
         });
+
+        let acp_model_button = ctx.add_typed_action_view(|_ctx| {
+            ActionButton::new("", AgentInputButtonTheme)
+                .with_icon(Icon::ClaudeLogo)
+                .with_tooltip("Choose the agent's model")
+                .with_size(button_size)
+                .with_tooltip_alignment(TooltipAlignment::Left)
+                .on_click(|ctx| {
+                    ctx.dispatch_typed_action(AgentInputFooterAction::OpenAgentModelPicker);
+                })
+        });
+        ctx.subscribe_to_model(
+            &crate::ai::acp_sessions::AcpSessions::handle(ctx),
+            |me, _, event, ctx| {
+                let crate::ai::acp_sessions::AcpSessionsEvent::Changed { conversation_id } =
+                    event;
+                if me.active_acp_conversation(ctx) == Some(*conversation_id) {
+                    me.update_acp_model_button(ctx);
+                    ctx.notify();
+                }
+            },
+        );
 
         let cli_button_size = ButtonSize::AgentInputButton;
         let file_explorer_button = ctx.add_typed_action_view(|ctx| {
@@ -889,6 +916,7 @@ impl AgentInputFooter {
                         me.sync_fast_forward_button(ctx);
                         me.update_context_window_button(ctx);
                         me.update_usage_button(ctx);
+                        me.update_acp_model_button(ctx);
                         me.retarget_usage_popover_if_open(ctx);
                         me.model_selector.update(ctx, |_, ctx| ctx.notify());
                         ctx.notify();
@@ -989,6 +1017,7 @@ impl AgentInputFooter {
             display_chip_config,
             fast_forward_button,
             handoff_to_cloud_button,
+            acp_model_button,
             #[cfg(feature = "voice_input")]
             cli_voice_input_lifecycle: VoiceInputLifecycle::default(),
             #[cfg(feature = "voice_input")]
@@ -2176,6 +2205,48 @@ impl AgentInputFooter {
         });
     }
 
+    /// The active conversation, if a local agent holds it — running now, or
+    /// recorded and waiting to be resumed on the next question.
+    fn active_acp_conversation(&self, app: &AppContext) -> Option<ai_types::AIConversationId> {
+        let conversation_id = BlocklistAIHistoryModel::as_ref(app)
+            .active_conversation(self.terminal_view_id)?
+            .id();
+        let held_by_agent = crate::ai::acp_sessions::AcpSessions::as_ref(app)
+            .contains(&conversation_id)
+            || crate::ai::acp_session_store::is_recorded(&conversation_id);
+        held_by_agent.then_some(conversation_id)
+    }
+
+    /// The model the active conversation's agent reported, if it is running.
+    fn acp_model_name(&self, app: &AppContext) -> Option<String> {
+        let conversation_id = self.active_acp_conversation(app)?;
+        crate::ai::acp_sessions::AcpSessions::as_ref(app)
+            .get(&conversation_id)?
+            .as_ref(app)
+            .current_model_name()
+    }
+
+    fn update_acp_model_button(&mut self, ctx: &mut ViewContext<Self>) {
+        let Some(conversation_id) = self.active_acp_conversation(ctx) else {
+            return;
+        };
+        let Some(session) =
+            crate::ai::acp_sessions::AcpSessions::as_ref(ctx).get(&conversation_id).cloned()
+        else {
+            return;
+        };
+        let session = session.as_ref(ctx);
+        let label = session.current_model_name().unwrap_or_default();
+        let icon = match session.harness() {
+            warp_cli::agent::Harness::Codex => Icon::OpenAILogo,
+            _ => Icon::ClaudeLogo,
+        };
+        self.acp_model_button.update(ctx, |button, ctx| {
+            button.set_label(label, ctx);
+            button.set_icon(Some(icon), ctx);
+        });
+    }
+
     fn update_context_window_button(&mut self, ctx: &mut ViewContext<Self>) {
         if let Some(conversation) =
             BlocklistAIHistoryModel::as_ref(ctx).active_conversation(self.terminal_view_id)
@@ -2306,6 +2377,27 @@ impl AgentInputFooter {
             && !item.is_available_during_handoff_compose()
         {
             return None;
+        }
+
+        // A local agent picks its own model, counts its own context and asks
+        // its own permissions, and none of Warp's hosted services stand behind
+        // it. The items below would show Warp's figures or act on Warp's
+        // agent, so in its conversation they are left out.
+        if self.active_acp_conversation(app).is_some() {
+            match item {
+                AgentToolbarItemKind::ModelSelector => {
+                    return self
+                        .acp_model_name(app)
+                        .map(|_| ChildView::new(&self.acp_model_button).finish());
+                }
+                AgentToolbarItemKind::ContextWindowUsage
+                | AgentToolbarItemKind::UsageSummary
+                | AgentToolbarItemKind::ShareSession
+                | AgentToolbarItemKind::FastForwardToggle
+                | AgentToolbarItemKind::HandoffToCloud
+                | AgentToolbarItemKind::FileAttach => return None,
+                _ => {}
+            }
         }
 
         match item {
@@ -2667,6 +2759,8 @@ pub enum AgentInputFooterAction {
         position: Vector2F,
     },
     ToggleUsagePopover,
+    /// Clicked the chip showing the local agent's model.
+    OpenAgentModelPicker,
 }
 
 impl TypedActionView for AgentInputFooter {
@@ -2849,6 +2943,9 @@ impl TypedActionView for AgentInputFooter {
                     widget_id: crate::settings_view::cli_agent_settings_widget_id(),
                 });
             }
+            AgentInputFooterAction::OpenAgentModelPicker => {
+                ctx.emit(AgentInputFooterEvent::OpenAgentModelPicker);
+            }
             AgentInputFooterAction::HandoffChipClicked => {
                 if FeatureFlag::OzHandoff.is_enabled()
                     && FeatureFlag::HandoffLocalCloud.is_enabled()
@@ -2888,6 +2985,8 @@ impl TypedActionView for AgentInputFooter {
 }
 
 pub enum AgentInputFooterEvent {
+    /// Open the local agent's model choices, as `/model` would.
+    OpenAgentModelPicker,
     #[cfg(feature = "voice_input")]
     ToggleVoiceInput(voice_input::VoiceInputToggledFrom),
     SelectFile,

@@ -581,8 +581,8 @@ impl Input {
                         // Each agent keeps its own conversation, so starting
                         // one does not silence another already running.
                         crate::ai::acp_sessions::AcpSessions::handle(ctx)
-                            .update(ctx, |sessions, _ctx| {
-                                sessions.insert(conversation_id, session)
+                            .update(ctx, |sessions, ctx| {
+                                sessions.insert(conversation_id, session, ctx)
                             });
 
                         // The conversation is created behind the terminal, so
@@ -702,8 +702,8 @@ impl Input {
                             )
                         });
                         crate::ai::acp_sessions::AcpSessions::handle(ctx)
-                            .update(ctx, |sessions, _ctx| {
-                                sessions.insert(conversation_id, session)
+                            .update(ctx, |sessions, ctx| {
+                                sessions.insert(conversation_id, session, ctx)
                             });
 
                         ctx.emit(Event::EnterAgentView {

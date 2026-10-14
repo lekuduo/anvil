@@ -3004,6 +3004,10 @@ impl Input {
                 | AgentInputFooterEvent::EnvironmentSelectorClosed => {
                     me.focus_input_box(ctx);
                 }
+                AgentInputFooterEvent::OpenAgentModelPicker => {
+                    me.replace_buffer_content("/model", ctx);
+                    me.send_typed_command_to_acp_session(ctx);
+                }
                 AgentInputFooterEvent::ToggleInlineModelSelector { initial_tab } => {
                     me.toggle_inline_model_selector_from_chip(*initial_tab, ctx);
                 }
@@ -15086,18 +15090,19 @@ impl Input {
         // The transcript is framed as a record rather than as the agent's own
         // memory, so it does not claim to have run commands another agent ran.
         session.update(ctx, |session, ctx| {
-            session.prompt(
+            session.prompt_shown_as(
                 format!(
                     "Here is a transcript of a conversation handled by a different agent. \
                      Read it as background; you did not do any of it yourself.\n\n{transcript}\
                      \n\nSummarise where things stand, then wait for my next question."
                 ),
+                format!("Catch up on the conversation so far ({})", launch.title),
                 ctx,
             )
         });
 
-        crate::ai::acp_sessions::AcpSessions::handle(ctx).update(ctx, |sessions, _ctx| {
-            sessions.insert(conversation_id, session);
+        crate::ai::acp_sessions::AcpSessions::handle(ctx).update(ctx, |sessions, ctx| {
+            sessions.insert(conversation_id, session, ctx);
         });
 
         // Without this the agent runs in a conversation nothing is showing,
@@ -15156,20 +15161,24 @@ impl Input {
 
         if !transcript.is_empty() {
             session.update(ctx, |session, ctx| {
-                session.prompt(
+                // The transcript is the conversation already on screen above,
+                // so the question shown says what was asked instead of
+                // repeating it.
+                session.prompt_shown_as(
                     format!(
                         "Here is a transcript of this conversation so far, handled by a \
                          different agent. Read it as background; you did not do any of it \
                          yourself.\n\n{transcript}\n\nSummarise where things stand, then \
                          wait for my next question."
                     ),
+                    format!("Catch up on the conversation so far ({})", launch.title),
                     ctx,
                 )
             });
         }
 
-        crate::ai::acp_sessions::AcpSessions::handle(ctx).update(ctx, |sessions, _ctx| {
-            sessions.insert(conversation_id, session);
+        crate::ai::acp_sessions::AcpSessions::handle(ctx).update(ctx, |sessions, ctx| {
+            sessions.insert(conversation_id, session, ctx);
         });
         Ok(())
     }
@@ -15350,8 +15359,8 @@ impl Input {
             )
         });
 
-        crate::ai::acp_sessions::AcpSessions::handle(ctx).update(ctx, |sessions, _ctx| {
-            sessions.insert(conversation_id, session.clone());
+        crate::ai::acp_sessions::AcpSessions::handle(ctx).update(ctx, |sessions, ctx| {
+            sessions.insert(conversation_id, session.clone(), ctx);
         });
         log::info!("{conversation_id:?} continues with {}", launch.title);
         Some(session)
