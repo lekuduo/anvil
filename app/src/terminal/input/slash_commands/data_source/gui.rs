@@ -20,6 +20,7 @@ use crate::ai::blocklist::agent_view::{AgentViewController, AgentViewControllerE
 use crate::ai::blocklist::block::cli_controller::CLISubagentController;
 use crate::search::SyncDataSource;
 use crate::search::data_source::{Query, QueryResult};
+use warp_core::ui::Icon as WarpIcon;
 use crate::search::mixer::DataSourceRunErrorWrapper;
 use crate::search::slash_command_menu::StaticCommand;
 use crate::search::slash_command_menu::static_commands::Availability;
@@ -149,6 +150,36 @@ impl GuiSlashCommandDataSource {
 
     pub fn is_agent_view_active(&self, ctx: &AppContext) -> bool {
         self.agent_view_controller.as_ref(ctx).is_active()
+    }
+
+    /// The menu for a conversation held by a local agent, if this is one.
+    ///
+    /// In such a conversation the commands are the agent's: Warp's own were
+    /// written for a hosted agent, and the same names mean different things
+    /// here. So the menu lists what the agent reported and nothing else.
+    pub(crate) fn acp_menu_items(
+        &self,
+        query_text: &str,
+        app: &AppContext,
+    ) -> Option<Vec<InlineItem>> {
+        let controller = self.agent_view_controller.as_ref(app);
+        if !controller.is_active() {
+            return None;
+        }
+        let conversation_id = controller.agent_view_state().active_conversation_id()?;
+        let session = crate::ai::acp_sessions::AcpSessions::as_ref(app)
+            .get(&conversation_id)?
+            .as_ref(app);
+        let icon = match session.harness() {
+            warp_cli::agent::Harness::Codex => WarpIcon::OpenAILogo,
+            _ => WarpIcon::ClaudeLogo,
+        };
+        Some(super::core::agent_menu_items(
+            query_text,
+            &session.menu_entries(),
+            icon,
+            app,
+        ))
     }
 
     pub fn set_active_repo_root(
@@ -338,6 +369,12 @@ impl SyncDataSource for GuiSlashCommandDataSource {
         }
 
         let query_text = query.text.trim().to_lowercase();
+        if let Some(items) = self.acp_menu_items(&query_text, app) {
+            return Ok(items
+                .into_iter()
+                .map(|item| item.with_compact_layout(self.is_cloud_mode_v2).into())
+                .collect());
+        }
         let mut results = self.match_active_commands(&query_text, app);
         // Skills invoke locally, so they're hidden on any cloud pane (live viewer,
         // disconnected follow-up, or read-only tombstone).

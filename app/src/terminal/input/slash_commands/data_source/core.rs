@@ -628,6 +628,49 @@ pub trait SlashCommandDataSource {
 /// Returns a value in `[0.0, 100.0]` based on the query's coverage of the name.
 /// An exact match yields the maximum bonus of 100; partial prefix matches yield
 /// a proportionally smaller bonus.
+/// Menu items for a local agent's own commands, matched against `query_text`.
+///
+/// An empty query lists every entry, in the order given, for the zero state.
+/// Results are returned lowest priority first, as every data source does.
+pub(super) fn agent_menu_items(
+    query_text: &str,
+    entries: &[(String, String)],
+    icon: WarpIcon,
+    app: &AppContext,
+) -> Vec<InlineItem> {
+    if query_text.is_empty() {
+        return entries
+            .iter()
+            .rev()
+            .map(|(name, description)| InlineItem::from_agent_command(name, description, icon, app))
+            .collect();
+    }
+
+    let mut results: Vec<InlineItem> = entries
+        .iter()
+        .filter_map(|(name, description)| {
+            let fuzzy = SlashCommandFuzzyMatchResult::try_match(query_text, name, Some(description))?;
+            let score = fuzzy.score();
+            if query_text.len() > 1 && score <= 25.0 {
+                return None;
+            }
+            let prefix_boost = prefix_match_bonus(query_text, name);
+            Some(
+                InlineItem::from_agent_command(name, description, icon, app)
+                    .with_name_match_result(fuzzy.name_match_result)
+                    .with_description_match_result(fuzzy.description_match_result)
+                    .with_score(
+                        OrderedFloat(score) * SCORE_MULTIPLIER
+                            + OrderedFloat(prefix_boost) * SCORE_MULTIPLIER
+                            + OrderedFloat(1. / name.len() as f64),
+                    ),
+            )
+        })
+        .collect();
+    results.sort_by_key(|item| item.score);
+    results
+}
+
 fn prefix_match_bonus(query: &str, name: &str) -> f64 {
     let name_lower = name.to_lowercase();
     let name_stripped = name_lower.strip_prefix('/').unwrap_or(&name_lower);
@@ -718,6 +761,28 @@ impl InlineItem {
             icon_path: Some(icon.into()),
             name: format!("/{}", &skill.name),
             description: Some(skill.description.clone()),
+            font_family: appearance.monospace_font_family(),
+            name_match_result: None,
+            description_match_result: None,
+            score: OrderedFloat(f64::MIN),
+            compact_layout: false,
+        }
+    }
+
+    pub(super) fn from_agent_command(
+        name: &str,
+        description: &str,
+        icon: WarpIcon,
+        app: &AppContext,
+    ) -> Self {
+        let appearance = Appearance::as_ref(app);
+        Self {
+            action: AcceptSlashCommandOrSavedPrompt::AgentCommand {
+                name: name.to_owned(),
+            },
+            icon_path: Some(icon.into()),
+            name: format!("/{name}"),
+            description: (!description.is_empty()).then(|| description.to_owned()),
             font_family: appearance.monospace_font_family(),
             name_match_result: None,
             description_match_result: None,

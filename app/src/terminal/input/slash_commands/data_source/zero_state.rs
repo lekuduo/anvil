@@ -42,6 +42,9 @@ impl SyncDataSource for GuiZeroStateDataSource {
         }
 
         let source = self.slash_command_data_source.as_ref(app);
+        if let Some(items) = source.acp_menu_items("", app) {
+            return Ok(items.into_iter().map(Into::into).collect());
+        }
         let is_cloud_mode_v2 = source.is_cloud_mode_v2();
         let mut results = source.ordered_zero_state_commands(app);
 

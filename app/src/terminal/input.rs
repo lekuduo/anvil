@@ -15186,6 +15186,19 @@ impl Input {
     /// other command goes to the agent as typed, which is how agents expect to
     /// receive them.
     fn submit_command_to_acp_session(&mut self, ctx: &mut ViewContext<Self>) -> bool {
+        // With the menu open on a match, Enter picks that match: what is typed
+        // so far is usually a prefix of it rather than the command itself.
+        if self.suggestions_mode_model.as_ref(ctx).is_slash_commands()
+            && self.inline_slash_commands_view.as_ref(ctx).result_count(ctx) > 0
+        {
+            return false;
+        }
+        self.send_typed_command_to_acp_session(ctx)
+    }
+
+    /// Sends what is in the input to the local agent as a command, if this
+    /// conversation is held by one and the input is a `/` command.
+    fn send_typed_command_to_acp_session(&mut self, ctx: &mut ViewContext<Self>) -> bool {
         let typed = self.editor.as_ref(ctx).buffer_text(ctx).trim().to_owned();
         let Some(command) = typed.strip_prefix('/') else {
             return false;

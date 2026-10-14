@@ -85,6 +85,10 @@ pub enum AcceptSlashCommandOrSavedPrompt {
         reference: SkillReference,
         name: String,
     },
+    /// A command the local agent in this conversation reported it answers to.
+    AgentCommand {
+        name: String,
+    },
 }
 impl InlineMenuAction for AcceptSlashCommandOrSavedPrompt {
     const MENU_TYPE: InlineMenuType = InlineMenuType::SlashCommands;
@@ -443,6 +447,14 @@ impl Input {
                     editor.set_buffer_text(format!("/{name} ").as_str(), ctx);
                 });
                 self.close_slash_commands_menu(ctx);
+            }
+            SlashCommandsEvent::SelectedAgentCommand { name } => {
+                // Picking a command runs it, as the agent's own interface does.
+                self.editor.update(ctx, |editor, ctx| {
+                    editor.set_buffer_text(format!("/{name}").as_str(), ctx);
+                });
+                self.close_slash_commands_menu(ctx);
+                self.send_typed_command_to_acp_session(ctx);
             }
         }
     }

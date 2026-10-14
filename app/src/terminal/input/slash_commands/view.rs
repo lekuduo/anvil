@@ -50,6 +50,10 @@ pub enum SlashCommandsEvent {
         reference: SkillReference,
         name: String,
     },
+    /// One of the local agent's own commands was selected.
+    SelectedAgentCommand {
+        name: String,
+    },
 }
 
 /// Wrapper around `InlineMenuView` specialized for slash commands.
@@ -204,6 +208,9 @@ impl InlineSlashCommandView {
                     reference: reference.clone(),
                     name: name.clone(),
                 });
+            }
+            AcceptSlashCommandOrSavedPrompt::AgentCommand { name } => {
+                ctx.emit(SlashCommandsEvent::SelectedAgentCommand { name: name.clone() });
             }
         }
     }

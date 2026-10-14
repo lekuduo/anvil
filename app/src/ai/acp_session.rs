@@ -670,6 +670,45 @@ impl AcpSessionModel {
         self.conversation_id
     }
 
+    /// The harness this session runs.
+    pub(crate) fn harness(&self) -> Harness {
+        self.harness
+    }
+
+    /// What the `/` menu offers in this conversation, as name and description.
+    ///
+    /// The agent's settings come first, since choosing a model or mode is the
+    /// most common thing to reach for, and their description shows what is
+    /// chosen now. The agent's own commands follow, minus any it reported
+    /// under a name a setting already uses, so the same name is not listed
+    /// twice with two different meanings.
+    pub(crate) fn menu_entries(&self) -> Vec<(String, String)> {
+        let mut entries = Vec::new();
+        for (command, category) in [
+            ("model", "model"),
+            ("mode", "mode"),
+            ("effort", "thought_level"),
+        ] {
+            if let Some(setting) = self.settings_in(category).next() {
+                let current = setting
+                    .choices
+                    .iter()
+                    .find(|choice| choice.value == setting.current_value)
+                    .map(|choice| choice.name.as_str())
+                    .unwrap_or(setting.current_value.as_str());
+                entries.push((command.to_owned(), format!("{} · {current}", setting.name)));
+            }
+        }
+        let taken: Vec<String> = entries.iter().map(|(name, _)| name.clone()).collect();
+        entries.extend(
+            self.commands
+                .iter()
+                .filter(|command| !taken.contains(&command.name))
+                .map(|command| (command.name.clone(), command.description.clone())),
+        );
+        entries
+    }
+
     /// The commands this agent answers to.
     pub(crate) fn commands(&self) -> &[AgentCommand] {
         &self.commands
