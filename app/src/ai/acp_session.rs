@@ -726,13 +726,8 @@ impl AcpSessionModel {
                 choices: setting
                     .choices
                     .iter()
-                    .map(|choice| {
-                        (
-                            choice.value.clone(),
-                            choice.name.clone(),
-                            acp_bridge::choice_label(choice),
-                        )
-                    })
+                    .zip(acp_bridge::setting_choice_labels(&setting))
+                    .map(|(choice, label)| (choice.value.clone(), choice.name.clone(), label))
                     .collect(),
             },
         );
@@ -815,11 +810,9 @@ impl AcpSessionModel {
 
     /// Changes one of the agent's settings.
     pub(crate) fn set_setting(&mut self, id: String, value: String, ctx: &mut ModelContext<Self>) {
-        // Kept locally as well so the menu shows the new value without waiting
-        // for the agent to report the change back.
-        if let Some(setting) = self.settings.iter_mut().find(|setting| setting.id == id) {
-            setting.current_value = value.clone();
-        }
+        // Not changed here: the agent reports what it set, which may differ
+        // from what was asked, and that report is what is shown.
+        log::info!("acp set setting {id} = {value}");
         if let Err(error) = self.session.send(SessionCommand::SetSetting { id, value }) {
             log::warn!("could not change the agent's setting: {error}");
         }
@@ -835,12 +828,37 @@ impl AcpSessionModel {
         });
     }
 
-    /// Whether the user turned on automatic approval for this conversation,
-    /// with the same footer toggle that does so for Warp's own agent.
-    fn approves_automatically(&self, ctx: &ModelContext<Self>) -> bool {
-        BlocklistAIHistoryModel::as_ref(ctx)
-            .conversation(&self.conversation_id)
-            .is_some_and(|conversation| conversation.autoexecute_any_action())
+    /// The agent's permission mode and the name of its current value, as the
+    /// agent reports them.
+    pub(crate) fn current_mode_name(&self) -> Option<String> {
+        let setting = self.settings_in("mode").next()?;
+        Some(
+            setting
+                .choices
+                .iter()
+                .find(|choice| choice.value == setting.current_value)
+                .map(|choice| choice.name.clone())
+                .unwrap_or_else(|| setting.current_value.clone()),
+        )
+    }
+
+    /// Moves the agent to its next permission mode, in the order it lists
+    /// them, as shift+tab does in the agent's own terminal interface.
+    /// Returns the new mode's name.
+    pub(crate) fn cycle_mode(&mut self, ctx: &mut ModelContext<Self>) -> Option<String> {
+        let setting = self.settings_in("mode").next()?;
+        if setting.choices.is_empty() {
+            return None;
+        }
+        let current = setting
+            .choices
+            .iter()
+            .position(|choice| choice.value == setting.current_value)
+            .unwrap_or(0);
+        let next = &setting.choices[(current + 1) % setting.choices.len()];
+        let (id, value, name) = (setting.id.clone(), next.value.clone(), next.name.clone());
+        self.set_setting(id, value, ctx);
+        Some(name)
     }
 
     /// The share of the agent's context window in use, from 0 to 1, once the
@@ -924,24 +942,11 @@ impl AcpSessionModel {
                 question_id,
                 actions,
                 option_labels,
-                allow_once_index,
             } => {
                 log::info!("acp session asked for permission: {question_id}");
-                // With automatic approval on, the user has already said yes to
-                // whatever comes next. The action itself is on screen as the
-                // agent reported it, so only the question is skipped.
-                if let Some(chosen_index) = allow_once_index
-                    && self.approves_automatically(ctx)
-                {
-                    log::info!("acp permission {question_id} approved automatically");
-                    if let Err(error) = self.session.send(SessionCommand::AnswerPermission {
-                        question_id,
-                        chosen_index,
-                    }) {
-                        log::warn!("could not answer the agent's permission request: {error}");
-                    }
-                    return;
-                }
+                // Whether to ask is the agent's to decide, by the permission
+                // mode it is in; a request that arrives is one it wants
+                // answered.
                 // Render the dialog first so the user can see what they are
                 // being asked before the answer is expected.
                 self.apply_actions(actions, ctx);
@@ -951,6 +956,16 @@ impl AcpSessionModel {
                 );
                 self.make_answerable(&question_id, ctx);
             }
+            SessionEvent::SettingFailed { error } => {
+                log::warn!("acp {error}");
+                if let Some(task_id) = self.current_task_id(ctx) {
+                    let actions = acp_bridge::status_message(
+                        &task_id,
+                        &format!("The agent did not accept the change: {error}"),
+                    );
+                    self.apply_actions(actions, ctx);
+                }
+            }
             SessionEvent::UsageUpdated { used, size } => {
                 self.context_usage = Some((used, size));
                 self.announce_change(ctx);
@@ -959,6 +974,14 @@ impl AcpSessionModel {
                 self.commands = commands;
             }
             SessionEvent::SettingsAvailable { settings } => {
+                log::info!(
+                    "acp settings: {}",
+                    settings
+                        .iter()
+                        .map(|setting| format!("{}={}", setting.id, setting.current_value))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
                 self.settings = settings;
                 self.announce_change(ctx);
             }
@@ -1011,6 +1034,27 @@ impl AcpSessionModel {
             acp_bridge::stamp_request_id(action, &self.turn_request_id);
         }
 
+        // The agent runs its own tools, so Warp's action queue never sees them
+        // and draws a finished call as cancelled. Each result the agent
+        // reports is recorded there too, which is where a card reads its
+        // status from.
+        let tool_results: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match &action.action {
+                Some(warp_multi_agent_api::client_action::Action::AddMessagesToTask(add)) => {
+                    Some(add.messages.iter())
+                }
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|message| match &message.message {
+                Some(warp_multi_agent_api::message::Message::ToolCallResult(result)) => {
+                    Some(result.clone())
+                }
+                _ => None,
+            })
+            .collect();
+
         let result = BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
             history.apply_client_actions(
                 &stream_id,
@@ -1028,6 +1072,15 @@ impl AcpSessionModel {
 
         if let Err(error) = result {
             log::warn!("could not apply agent output to the conversation: {error}");
+        }
+
+        if !tool_results.is_empty() {
+            let task_id = crate::ai::agent::task::TaskId::new(task_id.0.clone());
+            self.controller.update(ctx, |controller, ctx| {
+                for tool_result in &tool_results {
+                    controller.record_acp_tool_result(&task_id, tool_result, ctx);
+                }
+            });
         }
     }
 }

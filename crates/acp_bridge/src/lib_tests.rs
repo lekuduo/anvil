@@ -576,7 +576,7 @@ fn the_users_choice_selects_the_option_id_the_agent_offered() {
     let mut translator = translator();
 
     translator.request_permission(&permission_request("edit main.rs"));
-    let response = translator.permission_response("call-1", 1);
+    let response = translator.permission_response("permission-call-1", 1);
 
     // Warp reports a position; ACP expects the id that sat at it.
     let RequestPermissionOutcome::Selected(selected) = response.outcome else {
@@ -590,7 +590,7 @@ fn an_out_of_range_choice_cancels_rather_than_guessing() {
     let mut translator = translator();
 
     translator.request_permission(&permission_request("edit main.rs"));
-    let response = translator.permission_response("call-1", 99);
+    let response = translator.permission_response("permission-call-1", 99);
 
     // Falling back to any option would grant a permission the user never
     // chose.
@@ -617,8 +617,8 @@ fn a_dialog_can_only_be_answered_once() {
     let mut translator = translator();
 
     translator.request_permission(&permission_request("edit main.rs"));
-    translator.permission_response("call-1", 1);
-    let repeated = translator.permission_response("call-1", 1);
+    translator.permission_response("permission-call-1", 1);
+    let repeated = translator.permission_response("permission-call-1", 1);
 
     // A second answer would grant permission the agent is no longer waiting
     // on, for a decision the user already made.
@@ -634,7 +634,7 @@ fn ending_a_turn_abandons_an_unanswered_dialog() {
 
     translator.request_permission(&permission_request("edit main.rs"));
     translator.end_turn();
-    let response = translator.permission_response("call-1", 1);
+    let response = translator.permission_response("permission-call-1", 1);
 
     assert!(matches!(
         response.outcome,
@@ -817,4 +817,29 @@ fn stamping_leaves_an_existing_request_id_alone() {
         panic!("a question is added as a message");
     };
     assert!(add.messages.iter().all(|message| message.request_id == "turn-1"));
+}
+
+#[test]
+fn a_permission_dialog_does_not_share_the_id_of_the_call_it_asks_about() {
+    let mut translator = translator();
+    let call = translator.translate(&SessionUpdate::ToolCall(tool_call("call-1", "Write")));
+    let dialog = translator.request_permission(&permission_request("Write 1.txt"));
+
+    // Warp finds an action by its id; a dialog sharing the call's id is found
+    // in place of the call, and the question can then never be answered.
+    let call_id = match &call[0].action {
+        Some(client_action::Action::AddMessagesToTask(add)) => match &add.messages[0].message {
+            Some(MessageKind::ToolCall(call)) => call.tool_call_id.clone(),
+            _ => panic!("a tool call is added as a tool call message"),
+        },
+        _ => panic!("a tool call is added as a message"),
+    };
+    let dialog_id = match &dialog[0].action {
+        Some(client_action::Action::AddMessagesToTask(add)) => match &add.messages[0].message {
+            Some(MessageKind::ToolCall(call)) => call.tool_call_id.clone(),
+            _ => panic!("a dialog is added as a tool call message"),
+        },
+        _ => panic!("a dialog is added as a message"),
+    };
+    assert_ne!(call_id, dialog_id);
 }

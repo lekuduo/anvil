@@ -14,8 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    ContentBlock, ImageContent, InitializeRequest, NewSessionRequest, PermissionOptionKind,
-    PromptRequest, RequestPermissionRequest, ResourceLink,
+    ContentBlock, ImageContent, InitializeRequest, NewSessionRequest, PromptRequest, RequestPermissionRequest, ResourceLink,
     ResumeSessionRequest, SessionConfigId, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions,
     SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, TextContent,
@@ -42,11 +41,6 @@ pub enum SessionEvent {
         /// The options as shown. Warp reports a choice by the text the user
         /// picked, so this is what turns an answer back into a position.
         option_labels: Vec<String>,
-        /// The option that lets this one action go ahead, if the agent
-        /// offered one. Approving automatically picks this rather than an
-        /// option that would allow every later action too: turning automatic
-        /// approval off again should leave the agent asking.
-        allow_once_index: Option<usize>,
     },
     /// How full the agent's context window is, as it last reported.
     UsageUpdated { used: u64, size: u64 },
@@ -67,6 +61,8 @@ pub enum SessionEvent {
     CommandsAvailable { commands: Vec<AgentCommand> },
     /// The settings the agent exposes, as it last reported them.
     SettingsAvailable { settings: Vec<AgentSetting> },
+    /// The agent refused to change a setting.
+    SettingFailed { error: String },
     /// The prompt finished. The agent is idle but the session is still open.
     TurnEnded,
     /// The session ended and no further events will arrive.
@@ -252,6 +248,15 @@ async fn run_session(
         .name("anvil")
         .on_receive_notification(
             async move |notification: SessionNotification, _cx| {
+                // The agent changes its own settings too — leaving plan mode
+                // when a plan is accepted, for one — and reports the result.
+                if let SessionUpdate::ConfigOptionUpdate(update) = &notification.update {
+                    let settings: Vec<_> =
+                        update.config_options.iter().filter_map(describe_setting).collect();
+                    if !settings.is_empty() {
+                        let _ = update_events.send(SessionEvent::SettingsAvailable { settings });
+                    }
+                }
                 if let SessionUpdate::UsageUpdate(usage) = &notification.update {
                     let _ = update_events.send(SessionEvent::UsageUpdated {
                         used: usage.used,
@@ -282,7 +287,7 @@ async fn run_session(
         )
         .on_receive_request(
             async move |request: RequestPermissionRequest, responder, _connection| {
-                let question_id = request.tool_call.tool_call_id.to_string();
+                let question_id = crate::permission_question_id(&request);
                 let actions = lock(&permission_translator).request_permission(&request);
 
                 if actions.is_empty() {
@@ -301,10 +306,6 @@ async fn run_session(
                         .iter()
                         .map(|option| option.name.clone())
                         .collect(),
-                    allow_once_index: request
-                        .options
-                        .iter()
-                        .position(|option| option.kind == PermissionOptionKind::AllowOnce),
                 });
 
                 // The agent is blocked until the user decides, so wait for the
@@ -364,18 +365,52 @@ async fn run_session(
 
             // Prompts arrive one at a time and each runs to completion, since
             // an agent handles one turn per session at a time.
-            while let Some(command) = lock_async(&commands).await.recv().await {
+            loop {
+                // The receiver is locked only while waiting for the next
+                // command, never while one runs. A permission request arrives
+                // in the middle of a prompt and reads its answer from this same
+                // receiver; holding the lock across the prompt — which a
+                // `while let` on the guard does, since its temporaries live
+                // through the loop body — leaves that answer unread forever.
+                let next = {
+                    let mut receiver = lock_async(&commands).await;
+                    receiver.recv().await
+                };
+                let Some(command) = next else {
+                    break;
+                };
                 let (text, attachments) = match command {
                     SessionCommand::Prompt { text, attachments } => (text, attachments),
                     SessionCommand::SetSetting { id, value } => {
-                        connection
+                        // What the agent answers with is what it actually set,
+                        // which is shown instead of what was asked for. A
+                        // refusal is reported rather than ending the session.
+                        let result = connection
                             .send_request(SetSessionConfigOptionRequest::new(
                                 session_id.clone(),
-                                SessionConfigId::from(id),
-                                SessionConfigOptionValue::value_id(value),
+                                SessionConfigId::from(id.clone()),
+                                SessionConfigOptionValue::value_id(value.clone()),
                             ))
                             .block_task()
-                            .await?;
+                            .await;
+                        match result {
+                            Ok(response) => {
+                                let settings: Vec<_> = response
+                                    .config_options
+                                    .iter()
+                                    .filter_map(describe_setting)
+                                    .collect();
+                                if !settings.is_empty() {
+                                    let _ = turn_events
+                                        .send(SessionEvent::SettingsAvailable { settings });
+                                }
+                            }
+                            Err(error) => {
+                                let _ = turn_events.send(SessionEvent::SettingFailed {
+                                    error: format!("could not set {id} to {value}: {error}"),
+                                });
+                            }
+                        }
                         continue;
                     }
                     // Answers are consumed by the permission handler. One

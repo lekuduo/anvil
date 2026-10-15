@@ -79,7 +79,13 @@ fn main() -> anyhow::Result<()> {
                         setting.current_value,
                         setting.choices.len()
                     );
+                    for choice in &setting.choices {
+                        eprintln!("      {} — {}", choice.value, choice.name);
+                    }
                 }
+            }
+            SessionEvent::SettingFailed { error } => {
+                eprintln!("▸ setting refused: {error}");
             }
             SessionEvent::UsageUpdated { used, size } => {
                 eprintln!("▸ context {used}/{size}");
@@ -90,11 +96,12 @@ fn main() -> anyhow::Result<()> {
             SessionEvent::PermissionRequested {
                 question_id,
                 actions,
-                ..
+                option_labels,
             } => {
                 for action in &actions {
                     println!("{}", describe_action(action));
                 }
+                eprintln!("▸ options: {option_labels:?}");
                 eprintln!("▸ answering permission with option {}", cli.answer);
                 session.send(SessionCommand::AnswerPermission {
                     question_id,

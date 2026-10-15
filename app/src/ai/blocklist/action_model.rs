@@ -693,6 +693,19 @@ impl BlocklistAIActionModel {
             .remove(&conversation_id);
     }
 
+    /// Records the result of an action something else carried out — a tool a
+    /// local agent ran itself. Nothing here ran it, but its card reads its
+    /// status from here, and with no result it would be drawn as cancelled.
+    pub(crate) fn record_external_action_result(
+        &mut self,
+        result: AIAgentActionResult,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        self.past_action_results
+            .insert(result.id.clone(), Arc::new(result));
+        ctx.notify();
+    }
+
     /// Bulk restore action results from a list of exchanges (used when loading conversations from tasks)
     pub fn restore_action_results_from_exchanges(&mut self, exchanges: Vec<&AIAgentExchange>) {
         self.recording_spans_by_conversation.get_mut().clear();

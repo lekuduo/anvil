@@ -1049,6 +1049,17 @@ impl RequestedCommandView {
     ///
     /// If the command length is shorter than the previous update, then the command is truncated to the given byte length.
     pub fn apply_streamed_update(&mut self, command: &str, ctx: &mut ViewContext<Self>) {
+        // Streamed text normally only grows at its end, and the code below
+        // appends just the new tail. An update that rewrites what came before —
+        // a tool call announced with `{}` whose arguments arrive whole later —
+        // is not an extension, and appending its tail to the old text garbles
+        // both, so it replaces the text instead.
+        if !command.starts_with(self.command_text.as_str()) {
+            self.command_text.clear();
+            if let Some(editor) = &self.editor {
+                editor.update(ctx, |editor, ctx| editor.truncate(0, ctx));
+            }
+        }
         match command.len().cmp(&self.command_text.len()) {
             Ordering::Greater => {
                 // Check if the existing length falls on a valid UTF-8 character boundary.

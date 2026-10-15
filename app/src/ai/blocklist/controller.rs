@@ -3152,6 +3152,29 @@ impl BlocklistAIController {
         });
     }
 
+    /// Records the result of a tool a local agent ran, so its card shows
+    /// how the call ended rather than drawing it as cancelled.
+    pub(crate) fn record_acp_tool_result(
+        &mut self,
+        task_id: &TaskId,
+        tool_call_result: &warp_multi_agent_api::message::ToolCallResult,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let Some(AIAgentInput::ActionResult { result, .. }) =
+            crate::ai::agent::api::convert_conversation::convert_tool_call_result_to_input(
+                task_id,
+                tool_call_result,
+                &HashMap::new(),
+                &mut HashMap::new(),
+            )
+        else {
+            return;
+        };
+        self.action_model.update(ctx, |action_model, ctx| {
+            action_model.record_external_action_result(result, ctx);
+        });
+    }
+
     /// Makes a question a local agent asked answerable now.
     ///
     /// Warp runs the actions an answer produces once the response that carried

@@ -253,6 +253,10 @@ pub struct AgentInputFooter {
     /// place of Warp's own model picker: that one lists Warp's models, which
     /// mean nothing to the agent. Clicking it opens the agent's `/model`.
     acp_model_button: ViewHandle<ActionButton>,
+    /// The local agent's own permission mode — whether it asks before acting
+    /// — in place of Warp's automatic-approval toggle. Clicking it opens the
+    /// agent's `/mode` choices.
+    acp_mode_button: ViewHandle<ActionButton>,
 
     // CLI agent voice input state (self-contained, bypasses editor voice flow).
     #[cfg(feature = "voice_input")]
@@ -485,13 +489,22 @@ impl AgentInputFooter {
                     ctx.dispatch_typed_action(AgentInputFooterAction::OpenAgentModelPicker);
                 })
         });
+        let acp_mode_button = ctx.add_typed_action_view(|_ctx| {
+            ActionButton::new("", AgentInputButtonTheme)
+                .with_icon(Icon::FastForward)
+                .with_tooltip("Choose when the agent asks for permission (shift+tab to cycle)")
+                .with_size(button_size)
+                .with_tooltip_alignment(TooltipAlignment::Left)
+                .on_click(|ctx| {
+                    ctx.dispatch_typed_action(AgentInputFooterAction::OpenAgentModePicker);
+                })
+        });
         ctx.subscribe_to_model(
             &crate::ai::acp_sessions::AcpSessions::handle(ctx),
             |me, _, event, ctx| {
                 let crate::ai::acp_sessions::AcpSessionsEvent::Changed { conversation_id } =
                     event;
                 if me.active_acp_conversation(ctx) == Some(*conversation_id) {
-                    me.sync_fast_forward_button(ctx);
                     me.update_acp_model_button(ctx);
                     me.update_context_window_button(ctx);
                     ctx.notify();
@@ -1020,6 +1033,7 @@ impl AgentInputFooter {
             fast_forward_button,
             handoff_to_cloud_button,
             acp_model_button,
+            acp_mode_button,
             #[cfg(feature = "voice_input")]
             cli_voice_input_lifecycle: VoiceInputLifecycle::default(),
             #[cfg(feature = "voice_input")]
@@ -2228,6 +2242,15 @@ impl AgentInputFooter {
             .current_model_name()
     }
 
+    /// The permission mode the active conversation's agent reported.
+    fn acp_mode_name(&self, app: &AppContext) -> Option<String> {
+        let conversation_id = self.active_acp_conversation(app)?;
+        crate::ai::acp_sessions::AcpSessions::as_ref(app)
+            .get(&conversation_id)?
+            .as_ref(app)
+            .current_mode_name()
+    }
+
     /// The share of the agent's context window in use, if it has reported it.
     fn acp_context_window_usage(&self, app: &AppContext) -> Option<f32> {
         let conversation_id = self.active_acp_conversation(app)?;
@@ -2252,9 +2275,13 @@ impl AgentInputFooter {
             warp_cli::agent::Harness::Codex => Icon::OpenAILogo,
             _ => Icon::ClaudeLogo,
         };
+        let mode = session.current_mode_name().unwrap_or_default();
         self.acp_model_button.update(ctx, |button, ctx| {
             button.set_label(label, ctx);
             button.set_icon(Some(icon), ctx);
+        });
+        self.acp_mode_button.update(ctx, |button, ctx| {
+            button.set_label(mode, ctx);
         });
     }
 
@@ -2422,7 +2449,9 @@ impl AgentInputFooter {
                         .map(|_| ChildView::new(&self.context_window_button).finish());
                 }
                 AgentToolbarItemKind::FastForwardToggle => {
-                    return Some(ChildView::new(&self.fast_forward_button).finish());
+                    return self
+                        .acp_mode_name(app)
+                        .map(|_| ChildView::new(&self.acp_mode_button).finish());
                 }
                 AgentToolbarItemKind::UsageSummary
                 | AgentToolbarItemKind::ShareSession
@@ -2654,9 +2683,9 @@ impl View for AgentInputFooter {
         let session_settings = SessionSettings::as_ref(app);
         let left_items = session_settings.agent_footer_chip_selection.left_items();
         let mut right_items = session_settings.agent_footer_chip_selection.right_items();
-        // Warp leaves automatic approval out of its default footer and behind
-        // a flag. A local agent stops for permission far more often, so its
-        // conversation shows the toggle next to the model.
+        // A local agent decides when to ask for permission by its own mode,
+        // so its conversation shows that mode next to the model, in the slot
+        // Warp's automatic-approval toggle would take.
         if self.active_acp_conversation(app).is_some()
             && !right_items.contains(&AgentToolbarItemKind::FastForwardToggle)
         {
@@ -2804,6 +2833,8 @@ pub enum AgentInputFooterAction {
     ToggleUsagePopover,
     /// Clicked the chip showing the local agent's model.
     OpenAgentModelPicker,
+    /// Clicked the chip showing the local agent's permission mode.
+    OpenAgentModePicker,
 }
 
 impl TypedActionView for AgentInputFooter {
@@ -2989,6 +3020,9 @@ impl TypedActionView for AgentInputFooter {
             AgentInputFooterAction::OpenAgentModelPicker => {
                 ctx.emit(AgentInputFooterEvent::OpenAgentModelPicker);
             }
+            AgentInputFooterAction::OpenAgentModePicker => {
+                ctx.emit(AgentInputFooterEvent::OpenAgentModePicker);
+            }
             AgentInputFooterAction::HandoffChipClicked => {
                 if FeatureFlag::OzHandoff.is_enabled()
                     && FeatureFlag::HandoffLocalCloud.is_enabled()
@@ -3030,6 +3064,8 @@ impl TypedActionView for AgentInputFooter {
 pub enum AgentInputFooterEvent {
     /// Open the local agent's model choices, as `/model` would.
     OpenAgentModelPicker,
+    /// Open the local agent's permission modes, as `/mode` would.
+    OpenAgentModePicker,
     #[cfg(feature = "voice_input")]
     ToggleVoiceInput(voice_input::VoiceInputToggledFrom),
     SelectFile,

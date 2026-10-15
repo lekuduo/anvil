@@ -109,6 +109,16 @@ pub fn stamp_request_id(action: &mut ClientAction, request_id: &str) {
     }
 }
 
+/// The id a permission request's dialog is shown and answered under.
+///
+/// It is derived from the tool call the request is about but is not that
+/// call's id: the call is already in the conversation under its own id, and a
+/// dialog sharing it is found in place of the call — Warp then offers to run
+/// the agent's tool itself, and the question can never be answered.
+pub fn permission_question_id(request: &RequestPermissionRequest) -> String {
+    format!("permission-{}", request.tool_call.tool_call_id)
+}
+
 /// Builds the action that makes a conversation's task ready for output.
 ///
 /// A conversation starts with an optimistically created root task, which Warp
@@ -165,26 +175,17 @@ pub fn user_query(task_id: &TaskId, text: &str) -> Vec<ClientAction> {
 ///
 /// A model picker in an agent's conversation offers that agent's models, as
 /// the agent described them, rather than a list belonging to anything else.
-/// The current value is the recommended one so the card opens on it.
+/// The current value is marked as such rather than as a recommendation:
+/// nothing is being recommended, only chosen between.
 pub fn setting_question(
     task_id: &TaskId,
     question_id: &str,
     setting: &session::AgentSetting,
 ) -> Vec<ClientAction> {
-    let options = setting
-        .choices
-        .iter()
-        .map(|choice| ask_user_question::Option {
-            label: choice_label(choice),
-        })
+    let options = setting_choice_labels(setting)
+        .into_iter()
+        .map(|label| ask_user_question::Option { label })
         .collect();
-    let current = setting
-        .choices
-        .iter()
-        .position(|choice| choice.value == setting.current_value)
-        // The field is not optional; a current value the agent did not list
-        // among its choices falls back to the first, as the permission card does.
-        .unwrap_or(0) as i32;
 
     let message = Message {
         id: uuid::Uuid::new_v4().to_string(),
@@ -199,7 +200,8 @@ pub fn setting_question(
                         ask_user_question::question::QuestionType::MultipleChoice(
                             ask_user_question::MultipleChoice {
                                 options,
-                                recommended_option_index: current,
+                                // -1 is "no recommendation" to the card.
+                                recommended_option_index: -1,
                                 is_multiselect: false,
                                 supports_other: false,
                             },
@@ -523,7 +525,7 @@ impl Translator {
         // The dialog interrupts prose for the same reason a tool call does.
         self.open_messages.clear();
 
-        let question_id = request.tool_call.tool_call_id.to_string();
+        let question_id = permission_question_id(request);
         self.permission_options.insert(
             question_id.clone(),
             request
@@ -855,6 +857,24 @@ fn append_action(task_id: &TaskId, message_id: String, stream: Stream, text: &st
 /// Agents often write a description that begins with the choice's own name —
 /// "Opus 5.5 · Best for everyday tasks" for "Opus 5.5" — so the name is only
 /// prefixed when the description does not already carry it.
+/// The labels a setting's choice card shows, in order, with the current
+/// value marked. An answer comes back as one of these, so whoever reads it
+/// has to build them the same way.
+pub fn setting_choice_labels(setting: &session::AgentSetting) -> Vec<String> {
+    setting
+        .choices
+        .iter()
+        .map(|choice| {
+            let label = choice_label(choice);
+            if choice.value == setting.current_value {
+                format!("{label} (current)")
+            } else {
+                label
+            }
+        })
+        .collect()
+}
+
 pub fn choice_label(choice: &session::AgentSettingChoice) -> String {
     match &choice.description {
         Some(description) if description.starts_with(&choice.name) => description.clone(),

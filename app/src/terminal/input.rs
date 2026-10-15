@@ -3008,6 +3008,10 @@ impl Input {
                     me.replace_buffer_content("/model", ctx);
                     me.send_typed_command_to_acp_session(ctx);
                 }
+                AgentInputFooterEvent::OpenAgentModePicker => {
+                    me.replace_buffer_content("/mode", ctx);
+                    me.send_typed_command_to_acp_session(ctx);
+                }
                 AgentInputFooterEvent::ToggleInlineModelSelector { initial_tab } => {
                     me.toggle_inline_model_selector_from_chip(*initial_tab, ctx);
                 }
@@ -6439,6 +6443,30 @@ impl Input {
                 toast_stack.add_persistent_toast(DismissibleToast::error(message), window_id, ctx);
             });
         }
+    }
+
+    /// Moves the agent holding the conversation on screen to its next
+    /// permission mode. Returns false when no running agent holds it.
+    fn cycle_acp_mode(&mut self, ctx: &mut ViewContext<Self>) -> bool {
+        if !self.agent_view_controller.as_ref(ctx).is_active() {
+            return false;
+        }
+        let Some(conversation_id) = self
+            .ai_context_model
+            .as_ref(ctx)
+            .selected_conversation_id(ctx)
+        else {
+            return false;
+        };
+        let Some(session) = crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
+            .get(&conversation_id)
+            .cloned()
+        else {
+            return false;
+        };
+        session
+            .update(ctx, |session, ctx| session.cycle_mode(ctx))
+            .is_some()
     }
 
     /// Whether the conversation this input addresses is held by a local
@@ -13363,6 +13391,16 @@ impl Input {
     }
 
     fn input_shift_tab(&mut self, ctx: &mut ViewContext<Self>) {
+        // With no menu open, shift+tab in a local agent's conversation moves
+        // the agent to its next permission mode, as it does in the agent's
+        // own terminal interface.
+        if matches!(
+            self.suggestions_mode_model.as_ref(ctx).mode(),
+            InputSuggestionsMode::Closed
+        ) && self.cycle_acp_mode(ctx)
+        {
+            return;
+        }
         match self.suggestions_mode_model.as_ref(ctx).mode() {
             // If the model selector is open and has multiple tabs,
             // shift + tab should cycle between them.
