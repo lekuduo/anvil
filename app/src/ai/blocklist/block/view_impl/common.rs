@@ -215,6 +215,37 @@ pub fn status_message_naming_model(message: &str, model_display_name: &str) -> S
     }
 }
 
+/// What a local agent is doing, judged by the last thing it produced.
+fn acp_status_message(
+    output: Option<&crate::ai::agent::Shared<crate::ai::agent::AIAgentOutput>>,
+    action_model: &BlocklistAIActionModel,
+) -> String {
+    let Some(output) = output else {
+        return "Working...".to_owned();
+    };
+    let output = output.get();
+    match output.messages.last().map(|message| &message.message) {
+        Some(AIAgentOutputMessageType::Action(AIAgentAction {
+            id,
+            action: AIAgentActionType::CallMCPTool { name, .. },
+            ..
+        })) if action_model.get_action_result(id).is_none() => format!("Running {name}..."),
+        Some(AIAgentOutputMessageType::Action(AIAgentAction {
+            id,
+            action: AIAgentActionType::AskUserQuestion { .. },
+            ..
+        })) if action_model.get_action_result(id).is_none() => {
+            "Waiting for your answer...".to_owned()
+        }
+        Some(AIAgentOutputMessageType::Reasoning {
+            finished_duration: None,
+            ..
+        }) => "Thinking...".to_owned(),
+        Some(AIAgentOutputMessageType::Text(_)) => "Writing...".to_owned(),
+        _ => "Working...".to_owned(),
+    }
+}
+
 pub fn render_warping_indicator<V: View>(
     props: WarpingProps<'_, V>,
     app: &AppContext,
@@ -306,7 +337,35 @@ pub fn render_warping_indicator<V: View>(
         Some(model_display_name) => status_message_naming_model(message, model_display_name),
         None => message.to_owned(),
     };
-    let message = if let Some(summarization_type) = summarization_type {
+    // A local agent works through its turn without Warp asking it anything,
+    // so Warp's phases — "Preparing question..." once a question is on screen
+    // — stay put while the agent goes on running tools and thinking. Its
+    // status is read from what it last produced instead, with how long the
+    // turn has run so it is clear it has not stalled.
+    let acp_status = props
+        .model
+        .conversation(app)
+        .filter(|conversation| {
+            crate::ai::acp_sessions::AcpSessions::as_ref(app).contains(&conversation.id())
+        })
+        .map(|conversation| {
+            let elapsed = props
+                .model
+                .exchange_id(app)
+                .and_then(|exchange_id| conversation.exchange_with_id(exchange_id))
+                .and_then(|exchange| (chrono::Local::now() - exchange.start_time).to_std().ok());
+            (
+                acp_status_message(output_to_render.as_ref(), props.action_model),
+                elapsed,
+            )
+        });
+
+    let message = if let Some((status, elapsed)) = acp_status {
+        if let Some(elapsed) = elapsed {
+            non_shimmering_text = Some(format!(" • {}", format_elapsed_seconds(elapsed)));
+        }
+        status
+    } else if let Some(summarization_type) = summarization_type {
         // Choose the appropriate message based on summarization type
         let base_message = match summarization_type {
             SummarizationType::ConversationSummary => {

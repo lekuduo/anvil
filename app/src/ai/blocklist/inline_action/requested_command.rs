@@ -1275,7 +1275,21 @@ impl RequestedCommandView {
                 };
             }
             None => {
-                if self.block_model.status(app).is_streaming() {
+                // A local agent's tool is already running by the time its card
+                // appears — the agent runs it, not Warp — so the card names it
+                // rather than saying a command is still being written.
+                let is_agent_running_tool = matches!(self.action_type, RequestedActionViewType::McpTool)
+                    && self.block_model.conversation(app).is_some_and(|conversation| {
+                        crate::ai::acp_sessions::AcpSessions::as_ref(app)
+                            .contains(&conversation.id())
+                    });
+                if self.block_model.status(app).is_streaming() && is_agent_running_tool {
+                    title = format!("Running {}...", self.mcp_clean_tool_name()).into();
+                    font_color_override = Some(blended_colors::text_disabled(
+                        appearance.theme(),
+                        appearance.theme().surface_2(),
+                    ));
+                } else if self.block_model.status(app).is_streaming() {
                     title = LOADING_MESSAGE.into();
 
                     if !self
