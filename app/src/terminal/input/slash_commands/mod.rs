@@ -527,7 +527,7 @@ impl Input {
                     "starting an ACP agent: {agent_command} env={:?}",
                     launch.env
                 );
-                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+                let cwd = self.acp_working_directory(ctx);
                 let terminal_surface_id = self.terminal_view_id;
                 // The conversation comes first so the agent renders into a
                 // task that exists; actions naming an unknown task are dropped.
@@ -659,7 +659,7 @@ impl Input {
 
                 let conversation_id = forked.id();
                 let warp_task_id = forked.get_root_task_id().clone();
-                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+                let cwd = self.acp_working_directory(ctx);
                 let terminal_surface_id = self.terminal_view_id;
                 let task_id = acp_bridge::TaskId(warp_task_id.to_string());
 

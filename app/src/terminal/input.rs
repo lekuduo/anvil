@@ -15130,7 +15130,7 @@ impl Input {
             );
         });
 
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+        let cwd = self.acp_working_directory(ctx);
         let pending = crate::ai::acp_session::AcpSessionModel::spawn_agent(
             launch,
             task_id,
@@ -15195,7 +15195,7 @@ impl Input {
         transcript: String,
         ctx: &mut ViewContext<Self>,
     ) -> anyhow::Result<()> {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
+        let cwd = self.acp_working_directory(ctx);
         let pending = crate::ai::acp_session::AcpSessionModel::spawn_agent(
             launch,
             acp_bridge::TaskId(task_id.to_string()),
@@ -16629,6 +16629,19 @@ impl Input {
                 data_source.set_active_repo_root(repo_path, ctx);
             });
         }
+    }
+
+    /// The directory a local agent started from this input works in: the
+    /// one the terminal is in, as the prompt shows it. An agent scopes its
+    /// session, its project instructions and its file access to the directory
+    /// it starts in, so starting it where Warp itself was launched would put
+    /// it in the wrong project.
+    pub(crate) fn acp_working_directory(&self, ctx: &ViewContext<Self>) -> std::path::PathBuf {
+        self.active_session_path_if_local(ctx)
+            .map(Path::to_path_buf)
+            .or_else(dirs::home_dir)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from("/"))
     }
 
     fn active_session_path_if_local(&self, ctx: &ViewContext<Self>) -> Option<&Path> {
