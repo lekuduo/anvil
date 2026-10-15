@@ -829,10 +829,17 @@ impl BlocklistAIStatusBar {
         let model_in_use_name = model_warping_message
             .as_ref()
             .and_then(|message| message.model_display_name.clone());
+        // A local agent answers to its own permission modes and queues the
+        // user's questions itself. Warp's approve-everything and
+        // queue-next-prompt buttons act on Warp's agent, and its tips describe
+        // that agent, so in a local agent's conversation they are left out.
+        let is_local_agent =
+            crate::ai::acp_sessions::AcpSessions::as_ref(app).contains(&conversation.id());
         let secondary_element = match &model_warping_message {
             Some(message) if message.show_fallback_explanation => {
                 Some(render_fallback_explanation(model.as_ref(), app))
             }
+            _ if is_local_agent => None,
             _ => self.render_tip(app),
         };
 
@@ -844,7 +851,9 @@ impl BlocklistAIStatusBar {
                 shimmering_text_handle: &self.shimmering_text_handle,
                 model_in_use_name,
                 summarization_start_time: self.summarization_start_time,
-                auto_execute_button: (!model.request_type(app).is_passive_code_diff()).then_some(
+                auto_execute_button: (!model.request_type(app).is_passive_code_diff()
+                    && !is_local_agent)
+                    .then_some(
                     AutoExecuteButtonProps {
                         button_handle: &self.state_handles.autoexecute_button,
                         keystroke: self.autoexecute_keystroke.as_ref(),
@@ -855,7 +864,9 @@ impl BlocklistAIStatusBar {
                         is_locked: is_in_cloud_context(&terminal_model),
                     },
                 ),
-                queue_next_prompt_button: FeatureFlag::QueueSlashCommand.is_enabled().then_some(
+                queue_next_prompt_button: (FeatureFlag::QueueSlashCommand.is_enabled()
+                    && !is_local_agent)
+                    .then_some(
                     ButtonProps {
                         button_handle: &self.state_handles.queue_next_prompt_button,
                         keystroke: self.queue_next_prompt_keystroke.as_ref(),

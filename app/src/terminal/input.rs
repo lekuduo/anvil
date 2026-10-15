@@ -6447,7 +6447,7 @@ impl Input {
 
     /// Moves the agent holding the conversation on screen to its next
     /// permission mode. Returns false when no running agent holds it.
-    fn cycle_acp_mode(&mut self, ctx: &mut ViewContext<Self>) -> bool {
+    pub(crate) fn cycle_acp_mode(&mut self, ctx: &mut ViewContext<Self>) -> bool {
         if !self.agent_view_controller.as_ref(ctx).is_active() {
             return false;
         }
@@ -15286,11 +15286,17 @@ impl Input {
         else {
             return false;
         };
-        let Some(session) = crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
+        // A restored conversation's agent is started on the first thing
+        // addressed to it, a command as much as a question.
+        let session = match crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
             .get(&conversation_id)
             .cloned()
-        else {
-            return false;
+        {
+            Some(session) => session,
+            None => match self.reattach_acp_session(conversation_id, ctx) {
+                Some(session) => session,
+                None => return false,
+            },
         };
 
         let name = command.split_whitespace().next().unwrap_or_default();

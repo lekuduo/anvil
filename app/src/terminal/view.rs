@@ -9265,6 +9265,25 @@ impl TerminalView {
                 return;
             }
 
+            // A local agent's turn runs outside Warp's response streams, so
+            // the paths below that stop Warp's agent find nothing to stop.
+            // ctrl-c stops the agent itself while it is working.
+            if let Some(session) = self
+                .agent_view_controller
+                .as_ref(ctx)
+                .agent_view_state()
+                .active_conversation_id()
+                .and_then(|conversation_id| {
+                    crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
+                        .get(&conversation_id)
+                        .cloned()
+                })
+                .filter(|session| session.as_ref(ctx).is_turn_running())
+            {
+                session.update(ctx, |session, _| session.cancel());
+                return;
+            }
+
             if self.should_ctrl_c_exit_agent_view(ctx) {
                 self.agent_view_controller.update(ctx, |controller, ctx| {
                     controller.exit_agent_view_with_required_confirmation(
@@ -28219,6 +28238,15 @@ impl TypedActionView for TerminalView {
                 });
             }
             ToggleAutoexecuteMode => {
+                // A local agent decides when to ask by its own permission mode,
+                // so the shortcut that would approve everything for Warp's agent
+                // moves it to its next mode instead, as shift+tab does.
+                if self
+                    .input()
+                    .update(ctx, |input, ctx| input.cycle_acp_mode(ctx))
+                {
+                    return;
+                }
                 // Cloud (ambient) agent conversations run with fast-forward conceptually
                 // always on, so toggling it from the chip or keybinding is a no-op there.
                 let is_locked = {

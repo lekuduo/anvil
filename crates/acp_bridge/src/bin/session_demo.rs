@@ -35,6 +35,16 @@ struct Cli {
     /// Continue the agent's own session with this id instead of opening one.
     #[arg(long)]
     resume: Option<String>,
+
+    /// Ask the agent to stop this many seconds after the first prompt, which
+    /// is how stopping a turn mid-way is checked.
+    #[arg(long)]
+    cancel_after: Option<u64>,
+
+    /// Change one of the agent's settings before the first prompt, given as
+    /// `id=value` — `mode=auto`, for one.
+    #[arg(long)]
+    set: Vec<String>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -49,6 +59,16 @@ fn main() -> anyhow::Result<()> {
         cli.resume,
     )?;
 
+    for setting in &cli.set {
+        let Some((id, value)) = setting.split_once('=') else {
+            anyhow::bail!("--set takes id=value, not {setting}");
+        };
+        session.send(SessionCommand::SetSetting {
+            id: id.to_owned(),
+            value: value.to_owned(),
+        })?;
+    }
+
     let mut prompts = cli.prompt.into_iter();
     let Some(first) = prompts.next() else {
         anyhow::bail!("give at least one prompt to send");
@@ -57,6 +77,15 @@ fn main() -> anyhow::Result<()> {
         text: first,
         attachments: Vec::new(),
     })?;
+    let session = std::sync::Arc::new(session);
+    if let Some(seconds) = cli.cancel_after {
+        let session = std::sync::Arc::clone(&session);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            eprintln!("▸ cancelling");
+            let _ = session.cancel();
+        });
+    }
 
     // The session runs on its own runtime, so this thread only has to drain
     // events — exactly what the UI thread will do.

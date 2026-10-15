@@ -2969,6 +2969,14 @@ impl BlocklistAIController {
         // no-op when this conversation has no active background session.
         computer_use::end_background_session(&conversation_id.to_string());
 
+        // A local agent runs on, whatever Warp shows, until it is told to stop.
+        if let Some(session) = crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
+            .get(&conversation_id)
+            .cloned()
+        {
+            session.update(ctx, |session, _| session.cancel());
+        }
+
         // Cancel any pending auto-resume for this conversation.
         if let Some(handle) = self.pending_auto_resume_handles.remove(&conversation_id) {
             handle.abort();

@@ -983,6 +983,24 @@ impl BlocklistAIActionModel {
         conversation_id: AIConversationId,
         ctx: &mut ModelContext<Self>,
     ) {
+        // A local agent runs its own tools; the calls in its conversation are
+        // a record of what it did, not requests for Warp to act on. Running
+        // one here would run it a second time, or fail for want of a server
+        // Warp does not have. Only its questions are Warp's to handle.
+        let held_by_local_agent = crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
+            .contains(&conversation_id)
+            || crate::ai::acp_session_store::is_recorded(&conversation_id);
+        let actions: Vec<AIAgentAction> = if held_by_local_agent {
+            actions
+                .into_iter()
+                .filter(|action| matches!(action.action, AIAgentActionType::AskUserQuestion { .. }))
+                .collect()
+        } else {
+            actions
+        };
+        if actions.is_empty() {
+            return;
+        }
         self.action_order.insert(
             conversation_id,
             actions

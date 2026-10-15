@@ -310,6 +310,9 @@ struct QueuedPrompt {
     /// What the conversation shows as the question.
     shown: String,
     attachments: Vec<PromptAttachment>,
+    /// Set when this was a request to change one of the agent's settings —
+    /// `/model` and the like — which opens a card rather than being sent.
+    setting_category: Option<String>,
 }
 
 /// One agent session, bound to the conversation it renders into.
@@ -340,6 +343,12 @@ pub(crate) struct AcpSessionModel {
     /// How full the agent's context window is — tokens used and the window's
     /// size — once the agent has reported it.
     context_usage: Option<(u64, u64)>,
+    /// Whether the agent has opened its session. Its settings are reported
+    /// just before, so until then a request for one cannot be answered yet.
+    started: bool,
+    /// A setting asked for before the agent had said what its settings are,
+    /// by category and as typed. Shown once it has.
+    awaiting_settings: Option<(String, String)>,
     /// The id the current turn's messages are stored under. Warp splits a
     /// restored conversation into exchanges by it.
     turn_request_id: String,
@@ -430,6 +439,8 @@ impl AcpSessionModel {
             turn_open: pending.exchange_open,
             queued_prompts: VecDeque::new(),
             context_usage: None,
+            started: false,
+            awaiting_settings: None,
             turn_request_id: uuid::Uuid::new_v4().to_string(),
             commands: Vec::new(),
             settings: Vec::new(),
@@ -487,6 +498,7 @@ impl AcpSessionModel {
                 text,
                 shown,
                 attachments,
+                setting_category: None,
             },
             ctx,
         );
@@ -509,6 +521,7 @@ impl AcpSessionModel {
                 text,
                 shown,
                 attachments: Vec::new(),
+                setting_category: None,
             },
             ctx,
         );
@@ -528,6 +541,7 @@ impl AcpSessionModel {
             text,
             shown,
             attachments,
+            ..
         } = prompt;
         log::info!("acp prompt: {shown:?} with {} attachments", attachments.len());
         self.open_turn(Some(shown), ctx);
@@ -545,6 +559,12 @@ impl AcpSessionModel {
         let Some(prompt) = self.queued_prompts.pop_front() else {
             return;
         };
+        if let Some(category) = prompt.setting_category.clone() {
+            if !self.ask_setting(&category, prompt.text.clone(), ctx) {
+                self.prompt(prompt.text, ctx);
+            }
+            return;
+        }
         self.start_turn(prompt, ctx);
     }
 
@@ -696,6 +716,13 @@ impl AcpSessionModel {
         typed: String,
         ctx: &mut ModelContext<Self>,
     ) -> bool {
+        // An agent that is still starting has not said what its settings
+        // are. Sending the command as text in the meantime would ask the agent
+        // something it answers as a question, not show its choices.
+        if !self.started && self.settings.is_empty() {
+            self.awaiting_settings = Some((category.to_owned(), typed));
+            return true;
+        }
         let Some(setting) = self.settings_in(category).next().cloned() else {
             return false;
         };
@@ -706,6 +733,7 @@ impl AcpSessionModel {
                 text: typed.clone(),
                 shown: typed,
                 attachments: Vec::new(),
+                setting_category: Some(category.to_owned()),
             });
             return true;
         }
@@ -817,6 +845,33 @@ impl AcpSessionModel {
             log::warn!("could not change the agent's setting: {error}");
         }
         self.announce_change(ctx);
+    }
+
+    /// Whether the agent is in the middle of a turn.
+    pub(crate) fn is_turn_running(&self) -> bool {
+        self.turn_open
+    }
+
+    /// Stops the turn the agent is running.
+    ///
+    /// A permission question still on screen is answered as cancelled — the
+    /// protocol requires one, and the agent would otherwise wait on it — and
+    /// questions asked while the agent was busy are dropped, since stopping
+    /// is a request for the agent to do nothing more.
+    pub(crate) fn cancel(&mut self) {
+        self.queued_prompts.clear();
+        for (question_id, question) in self.pending_questions.drain() {
+            if let PendingQuestion::Permission { .. } = question {
+                let _ = self.session.send(SessionCommand::AnswerPermission {
+                    question_id,
+                    chosen_index: usize::MAX,
+                });
+            }
+        }
+        if let Err(error) = self.session.cancel() {
+            log::warn!("could not stop the agent: {error}");
+        }
+        log::info!("acp turn cancelled");
     }
 
     /// Lets views showing this agent's state, such as the footer's model chip,
@@ -988,6 +1043,12 @@ impl AcpSessionModel {
             SessionEvent::Started { session_id } => {
                 log::info!("acp session started: {session_id}");
                 self.remember_session(session_id);
+                self.started = true;
+                if let Some((category, typed)) = self.awaiting_settings.take()
+                    && !self.ask_setting(&category, typed.clone(), ctx)
+                {
+                    self.prompt(typed, ctx);
+                }
             }
             SessionEvent::TurnEnded => {
                 log::info!("acp session turn ended");

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    ContentBlock, ImageContent, InitializeRequest, NewSessionRequest, PromptRequest, RequestPermissionRequest, ResourceLink,
+    CancelNotification, ContentBlock, ImageContent, InitializeRequest, NewSessionRequest, PromptRequest, RequestPermissionRequest, ResourceLink,
     ResumeSessionRequest, SessionConfigId, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions,
     SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, TextContent,
@@ -153,6 +153,9 @@ pub enum SessionCommand {
 /// down its runtime.
 pub struct Session {
     commands: UnboundedSender<SessionCommand>,
+    /// Separate from `commands`: those are read one at a time between turns,
+    /// and a request to stop has to reach the agent during one.
+    cancels: UnboundedSender<()>,
     /// Kept so the runtime outlives the session rather than shutting down as
     /// soon as `start` returns.
     _runtime: tokio::runtime::Runtime,
@@ -199,13 +202,17 @@ impl Session {
             .build()?;
 
         let (command_tx, command_rx) = unbounded_channel();
+        let (cancel_tx, cancel_rx) = unbounded_channel();
         let (event_tx, event_rx) = unbounded_channel();
 
-        runtime.spawn(run_session(agent, cwd, task_id, resume, command_rx, event_tx));
+        runtime.spawn(run_session(
+            agent, cwd, task_id, resume, command_rx, cancel_rx, event_tx,
+        ));
 
         Ok((
             Self {
                 commands: command_tx,
+                cancels: cancel_tx,
                 _runtime: runtime,
             },
             event_rx,
@@ -221,6 +228,14 @@ impl Session {
             .send(command)
             .map_err(|_| anyhow::anyhow!("the agent session has ended"))
     }
+
+    /// Asks the agent to stop the turn it is running. The turn then ends as
+    /// any other does, with [`SessionEvent::TurnEnded`].
+    pub fn cancel(&self) -> anyhow::Result<()> {
+        self.cancels
+            .send(())
+            .map_err(|_| anyhow::anyhow!("the agent session has ended"))
+    }
 }
 
 /// Runs one session to completion on the background runtime.
@@ -230,6 +245,7 @@ async fn run_session(
     task_id: TaskId,
     resume: Option<String>,
     commands: UnboundedReceiver<SessionCommand>,
+    mut cancels: UnboundedReceiver<()>,
     events: UnboundedSender<SessionEvent>,
 ) {
     let translator = Arc::new(Mutex::new(Translator::new(task_id)));
@@ -361,6 +377,17 @@ async fn run_session(
             }
             let _ = started_events.send(SessionEvent::Started {
                 session_id: session_id.to_string(),
+            });
+
+            // Stopping is a notification the agent acts on mid-turn, so it is
+            // sent from its own task rather than waiting behind the prompt.
+            let cancel_connection = connection.clone();
+            let cancel_session = session_id.clone();
+            tokio::spawn(async move {
+                while cancels.recv().await.is_some() {
+                    let _ = cancel_connection
+                        .send_notification(CancelNotification::new(cancel_session.clone()));
+                }
             });
 
             // Prompts arrive one at a time and each runs to completion, since
