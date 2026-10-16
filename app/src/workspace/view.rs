@@ -22006,6 +22006,7 @@ impl Workspace {
         } else {
             self.auth_state
                 .user_photo_url()
+                .or_else(crate::ui_components::avatar::local_avatar_path)
                 .map(|url| AvatarContent::Image {
                     url,
                     display_name: display_name.clone(),

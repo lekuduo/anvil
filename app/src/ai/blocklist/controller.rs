@@ -3269,6 +3269,14 @@ impl BlocklistAIController {
                 log::warn!("could not open an exchange for the agent: {error}");
                 return;
             }
+            // The previous turn's end marked the conversation finished, and the status line
+            // only shows while it is in progress.
+            history.update_conversation_status(
+                terminal_surface_id,
+                conversation_id,
+                ConversationStatus::InProgress,
+                ctx,
+            );
 
             // The exchange exists but its output is not ready to receive
             // anything until the stream announces itself, which is the first

@@ -3640,8 +3640,10 @@ pub fn render_user_avatar(
     let background = avatar_color.unwrap_or_else(|| blended_colors::accent(theme).into());
     let avatar = Avatar::new(
         profile_image_path
+            .cloned()
+            .or_else(crate::ui_components::avatar::local_avatar_path)
             .map(|url| AvatarContent::Image {
-                url: url.to_owned(),
+                url,
                 display_name: user_display_name.to_owned(),
             })
             .unwrap_or(AvatarContent::DisplayName(user_display_name.to_owned())),
