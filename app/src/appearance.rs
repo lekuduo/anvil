@@ -210,6 +210,7 @@ impl AppearanceManager {
             if icon == AppIcon::Default
                 && ChannelState::channel() != Channel::Local
                 && self.app_icon_at_startup == AppIcon::Default
+                && !warp_core::paths::data_dir().join("app-icon.png").is_file()
             {
                 log::debug!("User has default icon selected, resetting to bundle default");
                 // Reset to nil to use the bundle's default icon.
@@ -222,6 +223,20 @@ impl AppearanceManager {
                 );
                 workspace.noteFileSystemChanged_(&bundle_path);
                 return;
+            }
+
+            // A picture of the user's own, put next to this build's other data, takes the place
+            // of the bundled icons. It is shown on the running app only: a build run straight
+            // from its binary has no bundle whose icon could be changed on disk.
+            let custom_icon = warp_core::paths::data_dir().join("app-icon.png");
+            if icon == AppIcon::Default && custom_icon.is_file() {
+                let path = NSString::from_str(&custom_icon.to_string_lossy());
+                if let Some(image) = NSImage::initWithContentsOfFile(NSImage::alloc(), &path) {
+                    // SAFETY: `setApplicationIconImage:` accepts a non-nil image.
+                    unsafe { ns_app.setApplicationIconImage(Some(&image)) };
+                    return;
+                }
+                log::warn!("Failed to load the app icon at {custom_icon:?}");
             }
 
             let icon_name = AppIconSettings::get_base_icon_file_name(icon);
