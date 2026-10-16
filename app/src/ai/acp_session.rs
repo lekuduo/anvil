@@ -138,13 +138,21 @@ pub(crate) fn acp_launch_for(harness: Harness) -> Option<AcpLaunch> {
 
     let title = harness_title(harness);
 
+    // The agent and every command it runs need the user's PATH, which an app
+    // opened from Finder does not inherit.
+    let mut env = env;
+    if let Some(path) = login_path() {
+        env.push(("PATH".to_owned(), path.to_owned()));
+    }
+
     // The bundled adapter comes first: fetching one on demand makes the
     // feature depend on the user's npm registry reaching the package, which
     // is a network away from working and fails with an error about a
     // dependency version rather than about the agent.
     if let Some(path) = bundled_adapter_path(adapter.bundled) {
+        let node = resolve_local_executable("node").unwrap_or_else(|| "node".to_owned());
         return Some(AcpLaunch {
-            command: format!("node {path}"),
+            command: shell_words::join([node, path]),
             env,
             title,
             harness,
@@ -215,6 +223,9 @@ fn bundled_adapter_path(relative: &str) -> Option<String> {
         // beside the source rather than inside an app bundle.
         let root = std::env::current_exe().ok()?;
         let candidates = [
+            // An app bundle carries them in Contents/Resources, beside the
+            // Contents/MacOS the executable runs from.
+            root.parent()?.parent()?.join("Resources/acp-adapters/node_modules"),
             root.parent()?.join("vendor/acp-adapters/node_modules"),
             root.parent()?
                 .parent()?
@@ -236,11 +247,50 @@ fn bundled_adapter_path(relative: &str) -> Option<String> {
     }
 }
 
-/// Finds `command` on `PATH`, on platforms that have one.
+/// The `PATH` of the user's login shell, once it has been captured.
+///
+/// An app opened from Finder inherits launchd's minimal `PATH`, which has none
+/// of the places `node`, `claude` or `codex` are usually installed.
+#[cfg(not(target_family = "wasm"))]
+static LOGIN_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+#[cfg(not(target_family = "wasm"))]
+fn login_path() -> Option<&'static str> {
+    LOGIN_PATH.get().map(String::as_str)
+}
+
+#[cfg(target_family = "wasm")]
+fn login_path() -> Option<&'static str> {
+    None
+}
+
+/// Starts capturing the login shell's `PATH` for agents to be found and run
+/// with. Until it arrives, the process's own `PATH` is used.
+#[cfg(all(not(target_family = "wasm"), feature = "local_tty"))]
+pub(crate) fn capture_login_path(ctx: &mut AppContext) {
+    let path = crate::terminal::local_shell::LocalShellState::handle(ctx)
+        .update(ctx, |state, ctx| state.get_interactive_path_env_var(ctx));
+    ctx.background_executor()
+        .spawn(async move {
+            if let Some(path) = path.await.filter(|path| !path.is_empty()) {
+                let _ = LOGIN_PATH.set(path);
+            }
+        })
+        .detach();
+}
+
+/// Finds `command` on the login shell's `PATH`, or the process's before that
+/// is known, on platforms that have one.
 fn resolve_local_executable(command: &str) -> Option<String> {
     #[cfg(not(target_family = "wasm"))]
     {
-        warp_util::path::resolve_executable(command).map(|path| path.display().to_string())
+        match login_path() {
+            Some(path) => {
+                warp_util::path::resolve_executable_in_path(command, std::ffi::OsStr::new(path))
+            }
+            None => warp_util::path::resolve_executable(command),
+        }
+        .map(|path| path.display().to_string())
     }
     #[cfg(target_family = "wasm")]
     {

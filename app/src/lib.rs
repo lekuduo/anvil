@@ -2385,6 +2385,8 @@ pub(crate) fn initialize_app(
     {
         ctx.add_singleton_model(LocalShellState::new);
         ctx.add_singleton_model(system::SystemInfo::new);
+        // Started now so the PATH is known by the time a user asks for an agent.
+        crate::ai::acp_session::capture_login_path(ctx);
     }
 
     // In a sandboxed Oz runner, mint IAP tokens by self-minting via Workload
