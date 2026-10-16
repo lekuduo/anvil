@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Installs the adapters that let Claude Code and Codex speak the Agent Client Protocol, into
+# vendor/acp-adapters/node_modules, where Anvil looks for them.
+#
+# The adapters are pinned by vendor/acp-adapters/package-lock.json. They are installed with
+# --omit=optional: each adapter can bundle its own copy of the agent, a few hundred megabytes, but
+# Anvil points it at the `claude` / `codex` already installed on the machine instead.
+#
+# Usage: ./script/install_acp_adapters [--registry <url>]
+set -euo pipefail
+
+cd "$(dirname "$0")/../vendor/acp-adapters"
+
+registry="https://registry.npmjs.org"
+if [[ "${1:-}" == "--registry" && -n "${2:-}" ]]; then
+    registry="$2"
+fi
+
+if ! command -v npm >/dev/null; then
+    echo "npm is required: install Node.js 20 or later first." >&2
+    exit 1
+fi
+
+npm ci --omit=optional --no-audit --no-fund --registry="$registry"
+echo "ACP adapters installed in $(pwd)/node_modules"

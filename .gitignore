@@ -70,3 +70,6 @@ __pycache__/
 # Project notes
 .note/
 .claude/scheduled_tasks.lock
+
+# ACP adapters are installed by script/install_acp_adapters.
+vendor/acp-adapters/node_modules
