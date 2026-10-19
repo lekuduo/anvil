@@ -270,11 +270,17 @@ impl View for AgentViewEntryBlock {
             return Empty::new().finish();
         }
 
-        let agent_icon = render_icon_with_status(
-            IconWithStatusVariant::OzAgent {
-                status: Some(conversation.status().clone()),
+        let status = Some(conversation.status().clone());
+        let variant = crate::ai::acp_session::conversation_harness(&self.conversation_id, app)
+            .and_then(|harness| {
+                crate::ui_components::agent_icon::local_agent_icon_variant(harness, status.clone())
+            })
+            .unwrap_or(IconWithStatusVariant::OzAgent {
+                status,
                 is_ambient: false,
-            },
+            });
+        let agent_icon = render_icon_with_status(
+            variant,
             24.,
             0.,
             theme,

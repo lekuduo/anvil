@@ -108,6 +108,19 @@ pub(crate) fn is_recorded(conversation_id: &AIConversationId) -> bool {
         .contains_key(&conversation_id.to_string())
 }
 
+/// The harness name `conversation_id` was held with, if one was recorded.
+///
+/// Like [`is_recorded`], this is asked while drawing, so it reads the cached
+/// records rather than copying them.
+pub(crate) fn harness_of(conversation_id: &AIConversationId) -> Option<String> {
+    RECORDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_or_insert_with(read_file)
+        .get(&conversation_id.to_string())
+        .map(|record| record.harness.clone())
+}
+
 /// Drops the record for `conversation_id`.
 ///
 /// Used when resuming is refused: a session the agent no longer has would be

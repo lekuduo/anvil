@@ -109,6 +109,28 @@ pub fn stamp_request_id(action: &mut ClientAction, request_id: &str) {
     }
 }
 
+/// Marks the messages an action adds with the time they arrived.
+///
+/// A restored conversation dates each exchange from its messages' times, and
+/// one with none is dated to the start of the Unix epoch, so every agent
+/// conversation reopened would read as decades old. Messages that already
+/// carry a time keep it.
+pub fn stamp_time(action: &mut ClientAction, now: std::time::SystemTime) {
+    let Some(inner) = action.action.as_mut() else {
+        return;
+    };
+    let messages: Vec<&mut Message> = match inner {
+        client_action::Action::AddMessagesToTask(add) => add.messages.iter_mut().collect(),
+        client_action::Action::UpdateTaskMessage(update) => update.message.iter_mut().collect(),
+        _ => Vec::new(),
+    };
+    for message in messages {
+        if message.timestamp.is_none() {
+            message.timestamp = Some(now.into());
+        }
+    }
+}
+
 /// The id a permission request's dialog is shown and answered under.
 ///
 /// It is derived from the tool call the request is about but is not that

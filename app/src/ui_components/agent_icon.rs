@@ -78,6 +78,23 @@ pub(crate) fn terminal_view_agent_icon_variant(
         return Some(agent_icon_variant_for_run(harness, status, is_cloud));
     }
 
+    // A conversation held by a local agent shows that agent's brand, not Warp's.
+    if cli_agent_session.is_none()
+        && let Some(variant) = terminal_view
+            .selected_conversation_id_for_chrome(app)
+            .and_then(|conversation_id| {
+                crate::ai::acp_session::conversation_harness(&conversation_id, app)
+            })
+            .and_then(|harness| {
+                local_agent_icon_variant(
+                    harness,
+                    terminal_view.selected_conversation_status_for_display(app),
+                )
+            })
+    {
+        return Some(variant);
+    }
+
     let inputs = TerminalIconInputs {
         is_ambient: is_cloud,
         cli_session: cli_agent_session.map(|session| CLISessionInputs {
@@ -101,6 +118,15 @@ pub(crate) fn agent_conversation_entry_icon_variant(
     entry: &AgentConversationEntry,
 ) -> IconWithStatusVariant {
     let status = entry.display.status.to_conversation_status();
+    if let Some(variant) = entry
+        .identity
+        .local_conversation_id
+        .and_then(|conversation_id| crate::ai::acp_session_store::harness_of(&conversation_id))
+        .and_then(|name| crate::ai::acp_session::harness_from_name(&name))
+        .and_then(|harness| local_agent_icon_variant(harness, Some(status.clone())))
+    {
+        return variant;
+    }
     agent_icon_variant_for_run(
         entry.display.harness.unwrap_or(Harness::Oz),
         status,
@@ -179,6 +205,22 @@ fn agent_icon_variant_from_terminal_inputs(
     }
 
     None
+}
+
+/// The icon for a conversation a local agent (Claude Code, Codex) holds: the
+/// agent's brand circle with the conversation's status. `None` for a harness
+/// with no brand of its own, which keeps Warp's icon.
+pub(crate) fn local_agent_icon_variant(
+    harness: Harness,
+    status: Option<ConversationStatus>,
+) -> Option<IconWithStatusVariant> {
+    let agent =
+        CLIAgent::from_harness(harness).filter(|agent| !matches!(agent, CLIAgent::Unknown))?;
+    Some(IconWithStatusVariant::CLIAgent {
+        agent,
+        status,
+        is_ambient: false,
+    })
 }
 
 /// Pure run-card logic: maps a [`Harness`], status, and ambient flag into an

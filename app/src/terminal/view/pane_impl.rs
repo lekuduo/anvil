@@ -1116,6 +1116,15 @@ impl TerminalView {
         }
     }
 
+    /// The id of the conversation the pane's chrome shows, if any.
+    pub(crate) fn selected_conversation_id_for_chrome(
+        &self,
+        ctx: &AppContext,
+    ) -> Option<ai_types::AIConversationId> {
+        self.selected_conversation_for_user_facing_chrome(ctx)
+            .map(|conversation| conversation.id())
+    }
+
     pub fn selected_conversation_display_title(&self, ctx: &AppContext) -> Option<String> {
         let is_ambient_agent = self.is_ambient_agent_session(ctx);
         self.selected_conversation_for_user_facing_chrome(ctx)

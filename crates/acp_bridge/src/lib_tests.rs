@@ -820,6 +820,24 @@ fn stamping_leaves_an_existing_request_id_alone() {
 }
 
 #[test]
+fn stamping_dates_each_added_message_once() {
+    let first = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+    let later = first + std::time::Duration::from_secs(60);
+    let mut actions = user_query(&TaskId("task".to_owned()), "hello");
+    for action in &mut actions {
+        stamp_time(action, first);
+        stamp_time(action, later);
+    }
+    let Some(client_action::Action::AddMessagesToTask(add)) = &actions[0].action else {
+        panic!("a question is added as a message");
+    };
+    // An undated message is restored as dated to the Unix epoch.
+    assert!(add.messages.iter().all(|message| {
+        message.timestamp.as_ref().map(|ts| ts.seconds) == Some(1_800_000_000)
+    }));
+}
+
+#[test]
 fn a_permission_dialog_does_not_share_the_id_of_the_call_it_asks_about() {
     let mut translator = translator();
     let call = translator.translate(&SessionUpdate::ToolCall(tool_call("call-1", "Write")));
