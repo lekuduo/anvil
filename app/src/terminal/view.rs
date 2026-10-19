@@ -15350,6 +15350,11 @@ impl TerminalView {
         version: AgentOnboardingVersion,
         ctx: &mut ViewContext<Self>,
     ) {
+        // The tutorial tours Warp's own agent and modes, which Anvil does not
+        // have in that form; its local agents are started with `/acp`.
+        if ChannelState::channel() == warp_core::channel::Channel::Oss {
+            return;
+        }
         // If we are already showing the onboarding callout, do nothing.
         if self.onboarding_callout_view.is_some() {
             log::warn!("Attempted to start onboarding tutorial when one is already active.");

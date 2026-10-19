@@ -1926,6 +1926,13 @@ impl RootView {
                     if FeatureFlag::ForceLogin.is_enabled() {
                         // ForceLogin is true for Preview
                         AuthOnboardingState::Auth(workspace_args.into())
+                    } else if ChannelState::channel() == warp_core::channel::Channel::Oss {
+                        // Anvil has no Warp account to sign in to. Warp's
+                        // first-run onboarding ends at its login screen, which
+                        // on a fresh machine stood between the user and the
+                        // terminal, so it opens straight onto the terminal.
+                        mark_local_onboarding_completed(ctx);
+                        AuthOnboardingState::Terminal(workspace_args.create_workspace(ctx))
                     } else if FeatureFlag::AgentOnboarding.is_enabled()
                         && !has_completed_local_onboarding(ctx)
                         && !workspace_args.workspace_setting.is_content_deep_link()
