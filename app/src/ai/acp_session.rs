@@ -145,6 +145,15 @@ pub(crate) fn acp_launch_for(harness: Harness) -> Option<AcpLaunch> {
         env.push(("PATH".to_owned(), path.to_owned()));
     }
 
+    // codex-acp starts in "Approve for me", which hands escalations to Codex's
+    // automatic reviewer instead of the user; when that reviewer is
+    // unavailable every escalation is denied with nothing to approve. Start
+    // where the Codex CLI does, asking the user; the mode chip can still
+    // switch to the reviewer.
+    if harness == Harness::Codex {
+        env.push(("INITIAL_AGENT_MODE".to_owned(), "read-only".to_owned()));
+    }
+
     // The bundled adapter comes first: fetching one on demand makes the
     // feature depend on the user's npm registry reaching the package, which
     // is a network away from working and fails with an error about a
@@ -193,6 +202,51 @@ fn harness_title(harness: Harness) -> String {
     .to_owned()
 }
 
+/// The most of a question kept as a conversation's title.
+const QUESTION_TITLE_MAX_CHARS: usize = 60;
+
+/// The title for a conversation called `current` once `question` is asked in
+/// it, or nothing if it should keep its title.
+///
+/// A conversation starts named after its agent, which says nothing to tell it
+/// apart from the next one. Only such a name is replaced, keeping any fork
+/// prefixes, so a title the user or a fork chose is left alone.
+fn title_from_question(current: &str, question: &str) -> Option<String> {
+    let fork_prefix = crate::ai::blocklist::FORK_PREFIX;
+    let mut name = current;
+    while let Some(rest) = name.strip_prefix(fork_prefix) {
+        name = rest;
+    }
+    let named_after_agent = [
+        Harness::Claude,
+        Harness::Codex,
+        Harness::Gemini,
+        Harness::OpenCode,
+    ]
+    .into_iter()
+    .any(|harness| harness_title(harness) == name);
+    if !named_after_agent {
+        return None;
+    }
+
+    let question = question
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    if question.starts_with('/') {
+        return None;
+    }
+    let question = question.split_whitespace().collect::<Vec<_>>().join(" ");
+    let question = if question.chars().count() > QUESTION_TITLE_MAX_CHARS {
+        let kept: String = question.chars().take(QUESTION_TITLE_MAX_CHARS).collect();
+        format!("{}…", kept.trim_end())
+    } else {
+        question
+    };
+    let prefixes = &current[..current.len() - name.len()];
+    Some(format!("{prefixes}{question}"))
+}
+
 /// The name a harness is selected by, as it is written in a record.
 ///
 /// This is the name the command line accepts rather than the title shown in
@@ -207,6 +261,19 @@ fn harness_name(harness: Harness) -> String {
 /// The harness a record names, if it is one this build can still start.
 pub(crate) fn harness_from_name(name: &str) -> Option<Harness> {
     <Harness as clap::ValueEnum>::from_str(name, /*ignore_case*/ true).ok()
+}
+
+/// The harness a local agent holds `conversation_id` with: the running
+/// session's, or else the one recorded for resuming it. Nothing for a
+/// conversation no local agent has held.
+pub(crate) fn conversation_harness(
+    conversation_id: &AIConversationId,
+    app: &AppContext,
+) -> Option<Harness> {
+    if let Some(session) = crate::ai::acp_sessions::AcpSessions::as_ref(app).get(conversation_id) {
+        return Some(session.as_ref(app).harness());
+    }
+    harness_from_name(&crate::ai::acp_session_store::harness_of(conversation_id)?)
 }
 
 /// Locates an adapter shipped with the application.
@@ -513,6 +580,7 @@ impl AcpSessionModel {
     /// renders it before the agent starts answering, so a reader sees the
     /// question above the reply rather than a reply to nothing.
     pub(crate) fn prompt(&mut self, text: String, ctx: &mut ModelContext<Self>) {
+        self.name_after_question(&text, ctx);
         // An agent answers one question at a time. Opening a second exchange
         // now would leave the running turn's output with nowhere to go, and
         // the end of that turn would close the exchange this question was
@@ -530,6 +598,7 @@ impl AcpSessionModel {
         attachments: Vec<PromptAttachment>,
         ctx: &mut ModelContext<Self>,
     ) {
+        self.name_after_question(&text, ctx);
         let shown = if attachments.is_empty() {
             text.clone()
         } else {
@@ -575,6 +644,26 @@ impl AcpSessionModel {
             },
             ctx,
         );
+    }
+
+    /// Names a conversation still called after its agent for the question
+    /// `text`, so conversations can be told apart in the list.
+    ///
+    /// Only what the user typed names it: a fork's catch-up prompt is the
+    /// application talking, and the agent's own `/` commands say nothing
+    /// about what the conversation is for.
+    fn name_after_question(&self, text: &str, ctx: &mut ModelContext<Self>) {
+        let conversation_id = self.conversation_id;
+        let Some(title) = BlocklistAIHistoryModel::as_ref(ctx)
+            .conversation(&conversation_id)
+            .and_then(|conversation| conversation.title())
+            .and_then(|current| title_from_question(&current, text))
+        else {
+            return;
+        };
+        BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+            history.apply_conversation_title(conversation_id, title, ctx);
+        });
     }
 
     fn queue_or_start(&mut self, prompt: QueuedPrompt, ctx: &mut ModelContext<Self>) {
@@ -1140,9 +1229,11 @@ impl AcpSessionModel {
             return;
         };
         let mut actions = actions;
+        let now = std::time::SystemTime::now();
         for action in &mut actions {
             acp_bridge::retarget_action(action, &task_id);
             acp_bridge::stamp_request_id(action, &self.turn_request_id);
+            acp_bridge::stamp_time(action, now);
         }
 
         // The agent runs its own tools, so Warp's action queue never sees them

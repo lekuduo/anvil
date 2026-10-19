@@ -54,7 +54,15 @@ fn an_installed_agent_is_pointed_at_rather_than_downloaded_again() {
         return;
     };
 
-    assert_eq!(launch.env, [("CODEX_PATH".to_owned(), path)]);
+    // The launch also starts Codex asking the user rather than its automatic
+    // reviewer, which cannot answer for it on an adapter-only setup.
+    assert_eq!(
+        launch.env,
+        [
+            ("CODEX_PATH".to_owned(), path),
+            ("INITIAL_AGENT_MODE".to_owned(), "read-only".to_owned()),
+        ]
+    );
     // Fetching the adapter should then skip the bundled agent binaries, which
     // are hundreds of megabytes of something already present.
     if launch.command.starts_with("npx") {
@@ -74,4 +82,33 @@ fn a_harness_that_speaks_acp_itself_needs_no_agent_path() {
         let launch = acp_launch_for(harness).expect("harness can be started");
         assert!(launch.env.is_empty(), "{harness:?} pointed somewhere");
     }
+}
+
+#[test]
+fn a_conversation_named_after_its_agent_is_named_after_its_first_question() {
+    assert_eq!(
+        title_from_question("Claude Code", "  \nfix the login bug\nand add a test"),
+        Some("fix the login bug".to_owned())
+    );
+    // A fork keeps saying it is one, whichever agent the source used.
+    assert_eq!(
+        title_from_question("(Fork) (Fork) Codex", "why is CI red"),
+        Some("(Fork) (Fork) why is CI red".to_owned())
+    );
+}
+
+#[test]
+fn a_chosen_title_or_an_agent_command_is_left_alone() {
+    assert_eq!(title_from_question("fix the login bug", "next question"), None);
+    assert_eq!(title_from_question("(Fork) fix the login bug", "next"), None);
+    assert_eq!(title_from_question("Codex", "/compact"), None);
+    assert_eq!(title_from_question("Codex", "   "), None);
+}
+
+#[test]
+fn a_long_question_is_shortened_for_the_title() {
+    let question = "a".repeat(100);
+    let title = title_from_question("Codex", &question).expect("named after the question");
+    assert_eq!(title.chars().count(), QUESTION_TITLE_MAX_CHARS + 1);
+    assert!(title.ends_with('…'));
 }
