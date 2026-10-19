@@ -19,7 +19,7 @@ use agent_client_protocol::schema::v1::{
     SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions,
     SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, TextContent,
 };
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, ConnectionTo};
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, ConnectionTo, UntypedMessage};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use warp_multi_agent_api::ClientAction;
 
@@ -50,7 +50,16 @@ pub enum SessionEvent {
     /// later process is what lets a conversation outlive the one it started
     /// in. It arrives before any output, since nothing can be produced until
     /// there is a session to produce it.
-    Started { session_id: String },
+    Started {
+        session_id: String,
+        /// Whether the agent accepts a follow-up into a running turn, through
+        /// [`Session::steer`]. Agents advertise it in their handshake.
+        steering: bool,
+        /// What [`Session::control_goal`] can ask of the agent's goal, as it
+        /// advertised: "set", "clear", and for some "pause" and "resume".
+        /// Empty for an agent without goals.
+        goal_actions: Vec<String>,
+    },
     /// The commands the agent answers to, as it last reported them.
     ///
     /// Agents own a command vocabulary of their own — `/model`, `/compact`
@@ -65,6 +74,13 @@ pub enum SessionEvent {
     SettingFailed { error: String },
     /// The prompt finished. The agent is idle but the session is still open.
     TurnEnded,
+    /// The agent answered a [`Session::steer`]. Steers are answered in the
+    /// order they were sent.
+    Steered { outcome: SteerOutcome },
+    /// The agent's goal changed: set, progressed, paused, met, or cleared.
+    GoalChanged { goal: Option<GoalSnapshot> },
+    /// The agent refused a [`Session::control_goal`].
+    GoalControlFailed { error: String },
     /// The session ended and no further events will arrive.
     ///
     /// Carries a message when it ended in failure. A session that ends while
@@ -126,6 +142,111 @@ pub enum PromptAttachment {
     },
 }
 
+/// What became of a follow-up sent into a running turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SteerOutcome {
+    /// It joined the turn; its output arrives with the turn's.
+    Injected,
+    /// The turn had already ended, so nothing was sent. It has to be asked as
+    /// a prompt of its own.
+    PromptRequired,
+    /// The turn had already ended and the agent started a new one for it on
+    /// its own. That turn's end is never reported.
+    StartedNewTurn,
+    /// It was not delivered.
+    Failed(String),
+}
+
+/// The objective an agent keeps working toward across turns, and how far it
+/// has got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalSnapshot {
+    pub objective: String,
+    /// "active", "paused", "blocked", "limited" or "complete".
+    pub status: String,
+    pub iterations: Option<u64>,
+    pub tokens_used: Option<u64>,
+    pub token_budget: Option<u64>,
+}
+
+/// Reads a goal from the `_meta` of a session info update.
+///
+/// Returns `None` when the update says nothing about the goal, and
+/// `Some(None)` when it says the goal was cleared.
+pub fn goal_update(
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<Option<GoalSnapshot>> {
+    let goal = meta?.get("goal")?;
+    if goal.is_null() {
+        return Some(None);
+    }
+    let objective = goal.get("objective")?.as_str()?.trim().to_owned();
+    let number = |key: &str| goal.get(key).and_then(serde_json::Value::as_u64);
+    Some(Some(GoalSnapshot {
+        objective,
+        status: goal
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("active")
+            .to_owned(),
+        iterations: number("iterations"),
+        tokens_used: number("tokensUsed"),
+        token_budget: number("tokenBudget"),
+    }))
+}
+
+/// The goal actions an agent's handshake advertises.
+pub fn advertised_goal_actions(
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Vec<String> {
+    meta.and_then(|meta| meta.get("goal"))
+        .filter(|goal| {
+            goal.get("controlMethod").and_then(serde_json::Value::as_str)
+                == Some(GOAL_CONTROL_METHOD)
+        })
+        .and_then(|goal| goal.get("actions"))
+        .and_then(serde_json::Value::as_array)
+        .map(|actions| {
+            actions
+                .iter()
+                .filter_map(|action| action.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The extension method an agent's goal is changed with.
+const GOAL_CONTROL_METHOD: &str = "_session/goal";
+
+/// The extension method a follow-up is sent into a running turn with.
+const STEER_METHOD: &str = "_session/steering";
+
+/// Whether an agent's handshake says it accepts [`STEER_METHOD`].
+pub fn advertises_steering(meta: Option<&serde_json::Map<String, serde_json::Value>>) -> bool {
+    meta.and_then(|meta| meta.get("steering"))
+        .and_then(|steering| steering.get("supported"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Reads an agent's answer to [`STEER_METHOD`].
+pub fn steer_outcome(response: &serde_json::Value) -> SteerOutcome {
+    match response.get("outcome").and_then(serde_json::Value::as_str) {
+        Some("injected") => SteerOutcome::Injected,
+        Some("promptRequired") => SteerOutcome::PromptRequired,
+        Some("startedNewTurn") => SteerOutcome::StartedNewTurn,
+        Some(other) => SteerOutcome::Failed(format!("the agent answered {other}")),
+        None => SteerOutcome::Failed(format!("unexpected answer: {response}")),
+    }
+}
+
+/// A follow-up for the running turn.
+#[derive(Debug)]
+struct Steer {
+    text: String,
+    attachments: Vec<PromptAttachment>,
+}
+
 /// Something the UI asks of a running session.
 #[derive(Debug)]
 pub enum SessionCommand {
@@ -156,6 +277,12 @@ pub struct Session {
     /// Separate from `commands`: those are read one at a time between turns,
     /// and a request to stop has to reach the agent during one.
     cancels: UnboundedSender<()>,
+    /// Separate for the same reason: a follow-up joins the turn that is
+    /// running, so it cannot wait for that turn to end.
+    steers: UnboundedSender<Steer>,
+    /// Separate again: pausing or clearing a goal is meant to take effect
+    /// while the turn pursuing it runs.
+    goal_controls: UnboundedSender<String>,
     /// Kept so the runtime outlives the session rather than shutting down as
     /// soon as `start` returns.
     _runtime: tokio::runtime::Runtime,
@@ -203,16 +330,20 @@ impl Session {
 
         let (command_tx, command_rx) = unbounded_channel();
         let (cancel_tx, cancel_rx) = unbounded_channel();
+        let (steer_tx, steer_rx) = unbounded_channel();
+        let (goal_tx, goal_rx) = unbounded_channel();
         let (event_tx, event_rx) = unbounded_channel();
 
         runtime.spawn(run_session(
-            agent, cwd, task_id, resume, command_rx, cancel_rx, event_tx,
+            agent, cwd, task_id, resume, command_rx, cancel_rx, steer_rx, goal_rx, event_tx,
         ));
 
         Ok((
             Self {
                 commands: command_tx,
                 cancels: cancel_tx,
+                steers: steer_tx,
+                goal_controls: goal_tx,
                 _runtime: runtime,
             },
             event_rx,
@@ -236,6 +367,27 @@ impl Session {
             .send(())
             .map_err(|_| anyhow::anyhow!("the agent session has ended"))
     }
+
+    /// Sends `text` into the turn the agent is running, for an agent that
+    /// advertised steering. The answer arrives as [`SessionEvent::Steered`].
+    pub fn steer(&self, text: String, attachments: Vec<PromptAttachment>) -> anyhow::Result<()> {
+        self.steers
+            .send(Steer { text, attachments })
+            .map_err(|_| anyhow::anyhow!("the agent session has ended"))
+    }
+
+    /// Asks the agent to `action` its goal — "pause" or "clear" — at once,
+    /// whether or not a turn is running. A refusal arrives as
+    /// [`SessionEvent::GoalControlFailed`]; the result as
+    /// [`SessionEvent::GoalChanged`].
+    ///
+    /// Setting or resuming a goal starts the agent working, so those are sent
+    /// as the `/goal` prompt instead, where the turn they start is followed.
+    pub fn control_goal(&self, action: &str) -> anyhow::Result<()> {
+        self.goal_controls
+            .send(action.to_owned())
+            .map_err(|_| anyhow::anyhow!("the agent session has ended"))
+    }
 }
 
 /// Runs one session to completion on the background runtime.
@@ -246,6 +398,8 @@ async fn run_session(
     resume: Option<String>,
     commands: UnboundedReceiver<SessionCommand>,
     mut cancels: UnboundedReceiver<()>,
+    mut steers: UnboundedReceiver<Steer>,
+    mut goal_controls: UnboundedReceiver<String>,
     events: UnboundedSender<SessionEvent>,
 ) {
     let translator = Arc::new(Mutex::new(Translator::new(task_id)));
@@ -258,6 +412,8 @@ async fn run_session(
     let permission_commands = Arc::clone(&commands);
     let turn_events = events.clone();
     let started_events = events.clone();
+    let steer_events = events.clone();
+    let goal_events = events.clone();
 
     let outcome = agent_client_protocol::Client
         .builder()
@@ -272,6 +428,11 @@ async fn run_session(
                     if !settings.is_empty() {
                         let _ = update_events.send(SessionEvent::SettingsAvailable { settings });
                     }
+                }
+                if let SessionUpdate::SessionInfoUpdate(info) = &notification.update
+                    && let Some(goal) = goal_update(info.meta.as_ref())
+                {
+                    let _ = update_events.send(SessionEvent::GoalChanged { goal });
                 }
                 if let SessionUpdate::UsageUpdate(usage) = &notification.update {
                     let _ = update_events.send(SessionEvent::UsageUpdated {
@@ -347,6 +508,8 @@ async fn run_session(
                 .block_task()
                 .await?;
             let accepts_images = initialized.agent_capabilities.prompt_capabilities.image;
+            let steering = advertises_steering(initialized.meta.as_ref());
+            let goal_actions = advertised_goal_actions(initialized.meta.as_ref());
             // Resuming reuses the id the agent already knows; opening a
             // session asks it for a new one. Either way the id is reported so
             // the next run of this program can ask for the same session.
@@ -377,6 +540,8 @@ async fn run_session(
             }
             let _ = started_events.send(SessionEvent::Started {
                 session_id: session_id.to_string(),
+                steering,
+                goal_actions,
             });
 
             // Stopping is a notification the agent acts on mid-turn, so it is
@@ -387,6 +552,56 @@ async fn run_session(
                 while cancels.recv().await.is_some() {
                     let _ = cancel_connection
                         .send_notification(CancelNotification::new(cancel_session.clone()));
+                }
+            });
+
+            // Follow-ups are sent from their own task for the same reason, one
+            // at a time so their answers come back in the order they were
+            // asked. An agent that has nothing running is asked to hand a
+            // follow-up back rather than start a turn nobody waits on.
+            let steer_connection = connection.clone();
+            let steer_session = session_id.clone();
+            tokio::spawn(async move {
+                while let Some(Steer { text, attachments }) = steers.recv().await {
+                    let params = serde_json::json!({
+                        "sessionId": steer_session.to_string(),
+                        "prompt": prompt_blocks(text, attachments, accepts_images),
+                        "_meta": { "steering": { "idleBehavior": "promptRequired" } },
+                    });
+                    let outcome = match UntypedMessage::new(STEER_METHOD, params) {
+                        Ok(request) => match steer_connection.send_request(request).block_task().await
+                        {
+                            Ok(response) => steer_outcome(&response),
+                            Err(error) => SteerOutcome::Failed(error.to_string()),
+                        },
+                        Err(error) => SteerOutcome::Failed(error.to_string()),
+                    };
+                    let _ = steer_events.send(SessionEvent::Steered { outcome });
+                }
+            });
+
+            let goal_connection = connection.clone();
+            let goal_session = session_id.clone();
+            tokio::spawn(async move {
+                while let Some(action) = goal_controls.recv().await {
+                    let params = serde_json::json!({
+                        "sessionId": goal_session.to_string(),
+                        "action": action,
+                    });
+                    let result = match UntypedMessage::new(GOAL_CONTROL_METHOD, params) {
+                        Ok(request) => goal_connection
+                            .send_request(request)
+                            .block_task()
+                            .await
+                            .map(|_| ())
+                            .map_err(|error| error.to_string()),
+                        Err(error) => Err(error.to_string()),
+                    };
+                    if let Err(error) = result {
+                        let _ = goal_events.send(SessionEvent::GoalControlFailed {
+                            error: format!("could not {action} the goal: {error}"),
+                        });
+                    }
                 }
             });
 

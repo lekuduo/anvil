@@ -119,8 +119,21 @@ fn main() -> anyhow::Result<()> {
             SessionEvent::UsageUpdated { used, size } => {
                 eprintln!("▸ context {used}/{size}");
             }
-            SessionEvent::Started { session_id } => {
-                eprintln!("▸ session {session_id}");
+            SessionEvent::Started {
+                session_id,
+                steering,
+                goal_actions,
+            } => {
+                eprintln!("▸ session {session_id} (steering: {steering}, goal: {goal_actions:?})");
+            }
+            SessionEvent::GoalChanged { goal } => {
+                eprintln!("▸ goal: {goal:?}");
+            }
+            SessionEvent::GoalControlFailed { error } => {
+                eprintln!("▸ goal control failed: {error}");
+            }
+            SessionEvent::Steered { outcome } => {
+                eprintln!("▸ steered: {outcome:?}");
             }
             SessionEvent::PermissionRequested {
                 question_id,

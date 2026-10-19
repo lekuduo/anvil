@@ -257,6 +257,9 @@ pub struct AgentInputFooter {
     /// — in place of Warp's automatic-approval toggle. Clicking it opens the
     /// agent's `/mode` choices.
     acp_mode_button: ViewHandle<ActionButton>,
+    /// The goal the local agent keeps working toward, shown while one is
+    /// set. Clicking it pauses or resumes the goal where the agent allows.
+    acp_goal_button: ViewHandle<ActionButton>,
 
     // CLI agent voice input state (self-contained, bypasses editor voice flow).
     #[cfg(feature = "voice_input")]
@@ -497,6 +500,16 @@ impl AgentInputFooter {
                 .with_tooltip_alignment(TooltipAlignment::Left)
                 .on_click(|ctx| {
                     ctx.dispatch_typed_action(AgentInputFooterAction::OpenAgentModePicker);
+                })
+        });
+        let acp_goal_button = ctx.add_typed_action_view(|_ctx| {
+            ActionButton::new("", AgentInputButtonTheme)
+                .with_icon(Icon::Compass)
+                .with_size(button_size)
+                .with_max_label_width(220.)
+                .with_tooltip_alignment(TooltipAlignment::Left)
+                .on_click(|ctx| {
+                    ctx.dispatch_typed_action(AgentInputFooterAction::ToggleAgentGoal);
                 })
         });
         ctx.subscribe_to_model(
@@ -1034,6 +1047,7 @@ impl AgentInputFooter {
             handoff_to_cloud_button,
             acp_model_button,
             acp_mode_button,
+            acp_goal_button,
             #[cfg(feature = "voice_input")]
             cli_voice_input_lifecycle: VoiceInputLifecycle::default(),
             #[cfg(feature = "voice_input")]
@@ -2242,6 +2256,17 @@ impl AgentInputFooter {
             .current_model_name()
     }
 
+    /// Whether the active conversation's agent has a goal set.
+    fn acp_has_goal(&self, app: &AppContext) -> bool {
+        self.active_acp_conversation(app)
+            .and_then(|conversation_id| {
+                crate::ai::acp_sessions::AcpSessions::as_ref(app)
+                    .get(&conversation_id)
+                    .cloned()
+            })
+            .is_some_and(|session| session.as_ref(app).goal().is_some())
+    }
+
     /// The permission mode the active conversation's agent reported.
     fn acp_mode_name(&self, app: &AppContext) -> Option<String> {
         let conversation_id = self.active_acp_conversation(app)?;
@@ -2276,6 +2301,9 @@ impl AgentInputFooter {
             _ => Icon::ClaudeLogo,
         };
         let mode = session.current_mode_name().unwrap_or_default();
+        let goal = session
+            .goal()
+            .map(|goal| goal_chip_text(goal, session.can_toggle_goal()));
         self.acp_model_button.update(ctx, |button, ctx| {
             button.set_label(label, ctx);
             button.set_icon(Some(icon), ctx);
@@ -2283,6 +2311,12 @@ impl AgentInputFooter {
         self.acp_mode_button.update(ctx, |button, ctx| {
             button.set_label(mode, ctx);
         });
+        if let Some((label, tooltip)) = goal {
+            self.acp_goal_button.update(ctx, |button, ctx| {
+                button.set_label(label, ctx);
+                button.set_tooltip(Some(tooltip), ctx);
+            });
+        }
     }
 
     fn update_context_window_button(&mut self, ctx: &mut ViewContext<Self>) {
@@ -2439,9 +2473,25 @@ impl AgentInputFooter {
         if self.active_acp_conversation(app).is_some() {
             match item {
                 AgentToolbarItemKind::ModelSelector => {
-                    return self
+                    let model = self
                         .acp_model_name(app)
                         .map(|_| ChildView::new(&self.acp_model_button).finish());
+                    // The goal sits beside the model rather than in a slot of
+                    // its own: it exists only for agents, and only while set.
+                    let Some(goal) = self
+                        .acp_has_goal(app)
+                        .then(|| ChildView::new(&self.acp_goal_button).finish())
+                    else {
+                        return model;
+                    };
+                    return Some(
+                        Flex::row()
+                            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                            .with_spacing(4.)
+                            .with_children(model)
+                            .with_child(goal)
+                            .finish(),
+                    );
                 }
                 AgentToolbarItemKind::ContextWindowUsage => {
                     return self
@@ -2835,6 +2885,8 @@ pub enum AgentInputFooterAction {
     OpenAgentModelPicker,
     /// Clicked the chip showing the local agent's permission mode.
     OpenAgentModePicker,
+    /// Clicked the chip showing the local agent's goal.
+    ToggleAgentGoal,
 }
 
 impl TypedActionView for AgentInputFooter {
@@ -3022,6 +3074,13 @@ impl TypedActionView for AgentInputFooter {
             }
             AgentInputFooterAction::OpenAgentModePicker => {
                 ctx.emit(AgentInputFooterEvent::OpenAgentModePicker);
+            }
+            AgentInputFooterAction::ToggleAgentGoal => {
+                if let Some(session) = self.active_acp_conversation(ctx).and_then(|id| {
+                    crate::ai::acp_sessions::AcpSessions::as_ref(ctx).get(&id).cloned()
+                }) {
+                    session.update(ctx, |session, ctx| session.toggle_goal(ctx));
+                }
             }
             AgentInputFooterAction::HandoffChipClicked => {
                 if FeatureFlag::OzHandoff.is_enabled()
@@ -3378,3 +3437,31 @@ impl ActionButtonTheme for NLDButtonTheme {
 #[cfg(test)]
 #[path = "mod_tests.rs"]
 mod tests;
+
+/// The goal chip's label and tooltip.
+fn goal_chip_text(goal: &acp_bridge::session::GoalSnapshot, can_toggle: bool) -> (String, String) {
+    let status = match goal.status.as_str() {
+        "active" => "Working",
+        "paused" => "Paused",
+        "blocked" => "Blocked",
+        "limited" => "Over budget",
+        "complete" => "Done",
+        other => other,
+    };
+    let mut tooltip = format!("Goal ({status}): {}", goal.objective);
+    if let Some(iterations) = goal.iterations {
+        tooltip.push_str(&format!("\n{iterations} rounds so far"));
+    }
+    match (goal.tokens_used, goal.token_budget) {
+        (Some(used), Some(budget)) => tooltip.push_str(&format!("\n{used} of {budget} tokens")),
+        (Some(used), None) => tooltip.push_str(&format!("\n{used} tokens used")),
+        _ => {}
+    }
+    tooltip.push_str(match (goal.status.as_str(), can_toggle) {
+        ("active", true) => "\nClick to pause and stop this round · /goal clear to drop it",
+        ("paused", true) => "\nClick to resume · /goal clear to drop it",
+        _ => "\n/goal clear to drop it",
+    });
+    // The status leads, so a long objective cut short never hides it.
+    (format!("{status} · {}", goal.objective), tooltip)
+}

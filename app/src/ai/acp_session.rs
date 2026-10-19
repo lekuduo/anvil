@@ -14,7 +14,8 @@ use std::collections::{HashMap, VecDeque};
 
 use acp_bridge::TaskId;
 use acp_bridge::session::{
-    AgentCommand, AgentSetting, PromptAttachment, Session, SessionCommand, SessionEvent,
+    AgentCommand, AgentSetting, GoalSnapshot, PromptAttachment, Session, SessionCommand,
+    SessionEvent, SteerOutcome,
 };
 use ai::agent::action_result::AskUserQuestionAnswerItem;
 use ai::skills::SkillPathOrigin;
@@ -200,6 +201,21 @@ fn harness_title(harness: Harness) -> String {
         Harness::Oz | Harness::Unknown => "Agent",
     }
     .to_owned()
+}
+
+/// The goal action `text` asks for that takes effect at once — `/goal pause`
+/// or `/goal clear` — if it is one.
+fn immediate_goal_action(text: &str) -> Option<&'static str> {
+    let mut words = text.split_whitespace();
+    if words.next() != Some("/goal") {
+        return None;
+    }
+    let action = match words.next()?.to_lowercase().as_str() {
+        "pause" => "pause",
+        "clear" => "clear",
+        _ => return None,
+    };
+    words.next().is_none().then_some(action)
 }
 
 /// The most of a question kept as a conversation's title.
@@ -457,6 +473,22 @@ pub(crate) struct AcpSessionModel {
     turn_open: bool,
     /// Questions asked while a turn was running, sent as turns end.
     queued_prompts: VecDeque<QueuedPrompt>,
+    /// Whether the agent accepts a follow-up into a running turn. One that
+    /// does is sent questions asked mid-turn at once rather than after.
+    steering: bool,
+    /// Prompts sent that the agent has not yet reported the end of. Distinct
+    /// from `turn_open`: a settings card holds an exchange open with nothing
+    /// running, and a follow-up handed back runs as a prompt of its own.
+    prompts_in_flight: usize,
+    /// Follow-ups sent into the running turn that the agent has not answered
+    /// yet, oldest first, since it answers them in order. Kept so one it hands
+    /// back can still be asked.
+    pending_steers: VecDeque<QueuedPrompt>,
+    /// The objective the agent keeps working toward across turns, as it last
+    /// reported it.
+    goal: Option<GoalSnapshot>,
+    /// What the agent lets be done to its goal at once, as it advertised.
+    goal_actions: Vec<String>,
     /// How full the agent's context window is — tokens used and the window's
     /// size — once the agent has reported it.
     context_usage: Option<(u64, u64)>,
@@ -555,6 +587,11 @@ impl AcpSessionModel {
             pending_questions: HashMap::new(),
             turn_open: pending.exchange_open,
             queued_prompts: VecDeque::new(),
+            steering: false,
+            prompts_in_flight: 0,
+            pending_steers: VecDeque::new(),
+            goal: None,
+            goal_actions: Vec::new(),
             context_usage: None,
             started: false,
             awaiting_settings: None,
@@ -580,6 +617,17 @@ impl AcpSessionModel {
     /// renders it before the agent starts answering, so a reader sees the
     /// question above the reply rather than a reply to nothing.
     pub(crate) fn prompt(&mut self, text: String, ctx: &mut ModelContext<Self>) {
+        // Pausing or clearing a goal is meant to stop the work it drives, so
+        // while that work runs it is sent at once rather than behind it. With
+        // nothing running it is an ordinary command: some agents answer the
+        // control with a turn of their own, which only a prompt is followed by.
+        if self.prompts_in_flight > 0
+            && let Some(action) = immediate_goal_action(&text)
+            && self.goal_actions.iter().any(|offered| offered == action)
+        {
+            self.control_goal(action);
+            return;
+        }
         self.name_after_question(&text, ctx);
         // An agent answers one question at a time. Opening a second exchange
         // now would leave the running turn's output with nowhere to go, and
@@ -667,6 +715,16 @@ impl AcpSessionModel {
     }
 
     fn queue_or_start(&mut self, prompt: QueuedPrompt, ctx: &mut ModelContext<Self>) {
+        // A command is the agent's to run between turns; sent into one, it
+        // would be read as words.
+        if self.steering
+            && self.prompts_in_flight > 0
+            && prompt.setting_category.is_none()
+            && !prompt.text.trim_start().starts_with('/')
+        {
+            self.steer(prompt, ctx);
+            return;
+        }
         if self.turn_open {
             self.queued_prompts.push_back(prompt);
             return;
@@ -684,12 +742,121 @@ impl AcpSessionModel {
         } = prompt;
         log::info!("acp prompt: {shown:?} with {} attachments", attachments.len());
         self.open_turn(Some(shown), ctx);
-        if let Err(error) = self
+        self.send_prompt(text, attachments);
+    }
+
+    fn send_prompt(&mut self, text: String, attachments: Vec<PromptAttachment>) {
+        match self
             .session
             .send(SessionCommand::Prompt { text, attachments })
         {
-            log::warn!("could not send a prompt to the agent session: {error}");
+            Ok(()) => self.prompts_in_flight += 1,
+            Err(error) => log::warn!("could not send a prompt to the agent session: {error}"),
         }
+    }
+
+    /// Sends a question into the turn the agent is running, as a follow-up it
+    /// takes into account now rather than after it finishes.
+    ///
+    /// The exchange is split at the question: the agent's answer so far stays
+    /// above it, and everything after renders below it, the way it reads in
+    /// the agent's own interface.
+    fn steer(&mut self, prompt: QueuedPrompt, ctx: &mut ModelContext<Self>) {
+        log::info!("acp steer: {:?}", prompt.shown);
+        if let Err(error) = self
+            .session
+            .steer(prompt.text.clone(), prompt.attachments.clone())
+        {
+            log::warn!("could not steer the agent session: {error}");
+            self.queued_prompts.push_back(prompt);
+            return;
+        }
+        self.close_turn(ctx);
+        self.open_turn(Some(prompt.shown.clone()), ctx);
+        self.pending_steers.push_back(prompt);
+    }
+
+    /// The goal the agent is working toward, if one is set.
+    pub(crate) fn goal(&self) -> Option<&GoalSnapshot> {
+        self.goal.as_ref()
+    }
+
+    /// Pauses a goal being pursued, or resumes a paused one, where the agent
+    /// allows it.
+    pub(crate) fn toggle_goal(&mut self, ctx: &mut ModelContext<Self>) {
+        let Some(goal) = &self.goal else {
+            return;
+        };
+        let offers = |action: &str| self.goal_actions.iter().any(|offered| offered == action);
+        match goal.status.as_str() {
+            // Pausing only stops the agent from starting another round; the
+            // round under way would run to the end. Someone pausing wants the
+            // work to stop, so that round is stopped too, and resuming picks
+            // the goal up again.
+            "active" if offers("pause") => {
+                if self.prompts_in_flight > 0 {
+                    self.control_goal("pause");
+                    self.cancel();
+                } else {
+                    self.prompt("/goal pause".to_owned(), ctx);
+                }
+            }
+            // Resuming starts the agent working, so it is a turn of its own
+            // and goes the way any command does.
+            "paused" if offers("resume") => self.prompt("/goal resume".to_owned(), ctx),
+            _ => {}
+        }
+    }
+
+    /// Whether [`Self::toggle_goal`] can do anything with the current goal.
+    pub(crate) fn can_toggle_goal(&self) -> bool {
+        let offers = |action: &str| self.goal_actions.iter().any(|offered| offered == action);
+        match self.goal.as_ref().map(|goal| goal.status.as_str()) {
+            Some("active") => offers("pause"),
+            Some("paused") => offers("resume"),
+            _ => false,
+        }
+    }
+
+    fn control_goal(&mut self, action: &str) {
+        log::info!("acp goal: {action}");
+        if let Err(error) = self.session.control_goal(action) {
+            log::warn!("could not {action} the agent's goal: {error}");
+        }
+    }
+
+    /// Applies the agent's answer to the oldest follow-up still waiting on one.
+    fn apply_steer_outcome(&mut self, outcome: SteerOutcome, ctx: &mut ModelContext<Self>) {
+        let Some(prompt) = self.pending_steers.pop_front() else {
+            log::warn!("the agent answered a follow-up that was never sent: {outcome:?}");
+            return;
+        };
+        match outcome {
+            SteerOutcome::Injected => {}
+            // The turn ended just before the follow-up reached it. The
+            // exchange already shows the question, so it is asked there.
+            SteerOutcome::PromptRequired => self.send_prompt(prompt.text, prompt.attachments),
+            // The agent took it up in a turn of its own, whose end it never
+            // reports, so the exchange ends with the turn it joined.
+            SteerOutcome::StartedNewTurn => {
+                log::warn!("the agent answered a follow-up in a turn of its own");
+            }
+            SteerOutcome::Failed(error) => {
+                log::warn!("could not steer the agent session: {error}");
+                self.queued_prompts.push_back(prompt);
+            }
+        }
+        self.end_turn_if_idle(ctx);
+    }
+
+    /// Closes the exchange once nothing the agent was asked is still running
+    /// or waiting on an answer, and starts the next question.
+    fn end_turn_if_idle(&mut self, ctx: &mut ModelContext<Self>) {
+        if self.prompts_in_flight > 0 || !self.pending_steers.is_empty() {
+            return;
+        }
+        self.close_turn(ctx);
+        self.start_next_queued_turn(ctx);
     }
 
     /// Starts the next queued question, if the user asked one while the agent
@@ -1179,8 +1346,16 @@ impl AcpSessionModel {
                 self.settings = settings;
                 self.announce_change(ctx);
             }
-            SessionEvent::Started { session_id } => {
-                log::info!("acp session started: {session_id}");
+            SessionEvent::Started {
+                session_id,
+                steering,
+                goal_actions,
+            } => {
+                log::info!(
+                    "acp session started: {session_id} (steering: {steering}, goal: {goal_actions:?})"
+                );
+                self.steering = steering;
+                self.goal_actions = goal_actions;
                 self.remember_session(session_id);
                 self.started = true;
                 if let Some((category, typed)) = self.awaiting_settings.take()
@@ -1191,8 +1366,26 @@ impl AcpSessionModel {
             }
             SessionEvent::TurnEnded => {
                 log::info!("acp session turn ended");
-                self.close_turn(ctx);
-                self.start_next_queued_turn(ctx);
+                self.prompts_in_flight = self.prompts_in_flight.saturating_sub(1);
+                self.end_turn_if_idle(ctx);
+            }
+            SessionEvent::GoalChanged { goal } => {
+                log::info!("acp goal changed: {goal:?}");
+                // A goal says what the conversation is for better than the
+                // `/goal` command that set it, which names nothing.
+                if let Some(goal) = &goal {
+                    let objective = goal.objective.clone();
+                    self.name_after_question(&objective, ctx);
+                }
+                self.goal = goal;
+                self.announce_change(ctx);
+            }
+            SessionEvent::GoalControlFailed { error } => {
+                log::warn!("{error}");
+            }
+            SessionEvent::Steered { outcome } => {
+                log::info!("acp steer answered: {outcome:?}");
+                self.apply_steer_outcome(outcome, ctx);
             }
             SessionEvent::Closed { error } => {
                 if let Some(error) = error {
@@ -1201,6 +1394,8 @@ impl AcpSessionModel {
                 // Nothing will answer what is still waiting, and the exchange
                 // the last turn opened would otherwise keep the input blocked.
                 self.queued_prompts.clear();
+                self.pending_steers.clear();
+                self.prompts_in_flight = 0;
                 self.close_turn(ctx);
                 self.events = None;
             }

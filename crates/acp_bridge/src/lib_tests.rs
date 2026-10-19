@@ -861,3 +861,96 @@ fn a_permission_dialog_does_not_share_the_id_of_the_call_it_asks_about() {
     };
     assert_ne!(call_id, dialog_id);
 }
+
+#[test]
+fn steering_is_used_only_with_an_agent_that_advertises_it() {
+    use crate::session::advertises_steering;
+
+    let meta = |value: serde_json::Value| value.as_object().cloned();
+    assert!(advertises_steering(
+        meta(serde_json::json!({ "steering": { "supported": true } })).as_ref()
+    ));
+    assert!(!advertises_steering(
+        meta(serde_json::json!({ "steering": { "supported": false } })).as_ref()
+    ));
+    assert!(!advertises_steering(meta(serde_json::json!({ "goal": {} })).as_ref()));
+    assert!(!advertises_steering(None));
+}
+
+#[test]
+fn every_answer_to_a_follow_up_is_read() {
+    use crate::session::{SteerOutcome, steer_outcome};
+
+    let answer = |outcome: &str| steer_outcome(&serde_json::json!({ "outcome": outcome }));
+    assert_eq!(answer("injected"), SteerOutcome::Injected);
+    assert_eq!(answer("promptRequired"), SteerOutcome::PromptRequired);
+    assert_eq!(answer("startedNewTurn"), SteerOutcome::StartedNewTurn);
+    // Anything else was not delivered, so it is asked again later rather than lost.
+    assert!(matches!(answer("failed"), SteerOutcome::Failed(_)));
+    assert!(matches!(
+        steer_outcome(&serde_json::json!(null)),
+        SteerOutcome::Failed(_)
+    ));
+}
+
+#[test]
+fn a_goal_is_read_from_a_session_info_update() {
+    use crate::session::goal_update;
+
+    let meta = |value: serde_json::Value| value.as_object().cloned();
+    let update = goal_update(
+        meta(serde_json::json!({ "goal": {
+            "objective": " ship the release ",
+            "status": "paused",
+            "iterations": 3,
+            "tokensUsed": 1200,
+            "tokenBudget": 5000,
+            "controlMethod": "_session/goal",
+        }}))
+        .as_ref(),
+    )
+    .expect("the update is about the goal")
+    .expect("a goal is set");
+    assert_eq!(update.objective, "ship the release");
+    assert_eq!(update.status, "paused");
+    assert_eq!(update.iterations, Some(3));
+    assert_eq!(update.tokens_used, Some(1200));
+    assert_eq!(update.token_budget, Some(5000));
+
+    // A cleared goal and an update about something else differ.
+    assert_eq!(
+        goal_update(meta(serde_json::json!({ "goal": null })).as_ref()),
+        Some(None)
+    );
+    assert_eq!(goal_update(meta(serde_json::json!({ "title": "x" })).as_ref()), None);
+}
+
+#[test]
+fn goal_actions_are_taken_from_the_handshake() {
+    use crate::session::advertised_goal_actions;
+
+    let meta = |value: serde_json::Value| value.as_object().cloned();
+    assert_eq!(
+        advertised_goal_actions(
+            meta(serde_json::json!({ "goal": {
+                "version": 1,
+                "controlMethod": "_session/goal",
+                "actions": ["set", "pause", "resume", "clear"],
+            }}))
+            .as_ref()
+        ),
+        ["set", "pause", "resume", "clear"]
+    );
+    // A goal controlled some other way is not one this client can drive.
+    assert!(
+        advertised_goal_actions(
+            meta(serde_json::json!({ "goal": {
+                "controlMethod": "_other/goal",
+                "actions": ["set"],
+            }}))
+            .as_ref()
+        )
+        .is_empty()
+    );
+    assert!(advertised_goal_actions(None).is_empty());
+}

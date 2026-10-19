@@ -112,3 +112,14 @@ fn a_long_question_is_shortened_for_the_title() {
     assert_eq!(title.chars().count(), QUESTION_TITLE_MAX_CHARS + 1);
     assert!(title.ends_with('…'));
 }
+
+#[test]
+fn only_pausing_or_clearing_a_goal_is_sent_at_once() {
+    assert_eq!(immediate_goal_action("/goal pause"), Some("pause"));
+    assert_eq!(immediate_goal_action("  /goal   CLEAR "), Some("clear"));
+    // Setting or resuming starts the agent working, which is a turn.
+    assert_eq!(immediate_goal_action("/goal resume"), None);
+    assert_eq!(immediate_goal_action("/goal pause the deploy work"), None);
+    assert_eq!(immediate_goal_action("/goal"), None);
+    assert_eq!(immediate_goal_action("pause"), None);
+}
