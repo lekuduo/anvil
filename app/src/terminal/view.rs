@@ -27146,6 +27146,11 @@ impl TerminalSurface for TerminalView {
 
     #[cfg(unix)]
     fn should_start_password_prompt_polling(&self, command: &str, ctx: &AppContext) -> bool {
+        // A bastion tab waits for its password prompt to sign in.
+        #[cfg(target_os = "macos")]
+        if crate::bastion::bastion_for_command(command).is_some() {
+            return true;
+        }
         if !self.would_emit_block_started_for_password_prompt_polling(command, ctx) {
             return false;
         }
@@ -27172,6 +27177,23 @@ impl TerminalSurface for TerminalView {
         block_index: Option<BlockIndex>,
         ctx: &mut ViewContext<Self>,
     ) {
+        // A bastion tab opened with a code signs in with it and the stored
+        // password; the user is not being asked for anything.
+        #[cfg(target_os = "macos")]
+        {
+            let command = block_index.and_then(|index| {
+                self.model
+                    .lock()
+                    .block_list()
+                    .block_at(index)
+                    .map(|block| block.command_to_string())
+            });
+            if let Some(input) = command.as_deref().and_then(crate::bastion::sign_in_input) {
+                self.write_to_pty(input.into_bytes(), ctx);
+                return;
+            }
+        }
+
         if FeatureFlag::SshDragAndDrop.is_enabled() {
             self.propagate_password_request(ctx);
         }

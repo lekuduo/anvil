@@ -7075,6 +7075,24 @@ impl Workspace {
             menu_items.push(docker_item.into_item());
         }
 
+        // 3c. Bastions: one entry each, asking for a one-time code only when
+        // ssh holds no signed-in connection to reuse.
+        #[cfg(target_os = "macos")]
+        for bastion in crate::bastion::load() {
+            let tab_config = bastion.tab_config(!bastion.is_connected());
+            let label = if tab_config.params.is_empty() {
+                format!("{} (已连接)", tab_config.name)
+            } else {
+                tab_config.name.clone()
+            };
+            menu_items.push(
+                MenuItemFields::new(label)
+                    .with_on_select_action(WorkspaceAction::SelectTabConfig(tab_config))
+                    .with_icon(icons::Icon::Key)
+                    .into_item(),
+            );
+        }
+
         // 4. User tab configs
         if FeatureFlag::TabConfigs.is_enabled() {
             let tab_configs = WarpConfig::as_ref(ctx).tab_configs().to_vec();
@@ -7329,6 +7347,12 @@ impl Workspace {
         ctx: &mut ViewContext<Self>,
     ) {
         let tab_color = tab_config.color;
+        // A bastion's code is held for its password prompt rather than put in
+        // the command, where it would be kept in the block and the history.
+        #[cfg(target_os = "macos")]
+        if let Some(code) = param_values.get(crate::bastion::OTP_PARAM) {
+            crate::bastion::hold_code_for_tab(&tab_config, code);
+        }
         let (rendered_title, pane_template) =
             crate::tab_configs::render_tab_config(&tab_config, &param_values, worktree_branch_name);
         self.add_tab_with_pane_layout(
@@ -7352,6 +7376,10 @@ impl Workspace {
         tab_config: crate::tab_configs::TabConfig,
         ctx: &mut ViewContext<Self>,
     ) {
+        #[cfg(target_os = "macos")]
+        if tab_config.params.contains_key(crate::bastion::OTP_PARAM) {
+            crate::bastion::prefetch_password_for_tab(&tab_config);
+        }
         if tab_config.params.is_empty() {
             let is_worktree_config = tab_config.is_worktree();
             let worktree_branch_name = self.maybe_generate_worktree_name(&tab_config);

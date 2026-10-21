@@ -10,6 +10,8 @@ mod app_state;
 mod auth;
 mod autoupdate;
 mod banner;
+#[cfg(target_os = "macos")]
+mod bastion;
 mod billing;
 mod changelog_model;
 mod chip_configurator;

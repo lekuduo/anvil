@@ -976,6 +976,9 @@ if [[ "$ARTIFACT" = app ]]; then
 
     local args=(
       --volname "$WARP_APP_NAME"
+      # Finder holds the volume briefly after laying it out, which outlasts
+      # create-dmg's default 5 detach retries often enough to fail a bundle.
+      --hdiutil-retries 15
       # For --no-internet-enable, see https://github.com/create-dmg/create-dmg/issues/179
       --no-internet-enable
       --background app/assets/resources/mac/warp_install_image.png

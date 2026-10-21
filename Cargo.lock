@@ -15453,6 +15453,7 @@ dependencies = [
  "rustls",
  "schemars 1.0.4",
  "secret_redaction",
+ "security-framework 2.9.2",
  "security-framework-sys",
  "sentry",
  "sentry-log",
