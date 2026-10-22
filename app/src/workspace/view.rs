@@ -10816,9 +10816,13 @@ impl Workspace {
         });
 
         let item_kind = match &hovered_action {
-            Some(WorkspaceAction::SelectTabConfig(config)) => SidecarItemKind::UserTabConfig {
-                config: config.clone(),
-            },
+            // A config with no file behind it, such as an SSH host, has nothing
+            // to make default, so it gets no sidecar.
+            Some(WorkspaceAction::SelectTabConfig(config)) if config.source_path.is_some() => {
+                SidecarItemKind::UserTabConfig {
+                    config: config.clone(),
+                }
+            }
             Some(WorkspaceAction::AddAgentTab) => SidecarItemKind::BuiltIn {
                 name: label.to_string(),
                 default_mode: DefaultSessionMode::Agent,
