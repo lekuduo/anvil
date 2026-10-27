@@ -117,6 +117,10 @@ pub struct BlocklistAIStatusBar {
     /// Handle for the 1-second periodic timer that refreshes the "Last read …" suffix in
     /// the warping indicator while the active block has a recorded LRC snapshot.
     last_read_refresh_handle: Option<SpawnedFutureHandle>,
+    /// Handle for the 1-second timer that keeps a local agent's elapsed time moving. Such an
+    /// agent can think for a long while without producing output, which is otherwise the only
+    /// thing that redraws the indicator.
+    local_agent_tick_handle: Option<SpawnedFutureHandle>,
 
     latest_response_stream_id: Option<ResponseStreamId>,
 
@@ -167,6 +171,7 @@ impl BlocklistAIStatusBar {
                         me.latest_response_stream_id = Some(response_stream_id);
                     }
                     me.reset_model_for_exchange(*exchange_id, *conversation_id, ctx);
+                    me.start_local_agent_tick(ctx);
                 }
                 BlocklistAIHistoryEvent::ClearedConversationsForTerminalSurface { .. } => {
                     me.active_exchange_model = None;
@@ -188,6 +193,7 @@ impl BlocklistAIStatusBar {
                     }
                 }
                 BlocklistAIHistoryEvent::UpdatedConversationStatus { .. } => {
+                    me.start_local_agent_tick(ctx);
                     ctx.notify();
                 }
                 BlocklistAIHistoryEvent::SetActiveConversation {
@@ -370,6 +376,7 @@ impl BlocklistAIStatusBar {
             latest_response_stream_id: None,
             is_summarization_cancel_dialog_open: false,
             summarization_timer_handle: None,
+            local_agent_tick_handle: None,
             summarization_start_time: None,
             last_read_refresh_handle: None,
             ambient_agent_view_model: None,
@@ -649,6 +656,37 @@ impl BlocklistAIStatusBar {
                 });
             }
         }
+    }
+
+    /// Whether the active exchange is a local agent's turn that is still running.
+    fn is_local_agent_turn_running(&self, app: &AppContext) -> bool {
+        self.active_exchange_model
+            .as_ref()
+            .and_then(|model| model.conversation(app))
+            .is_some_and(|conversation| {
+                conversation.status().is_in_progress()
+                    && crate::ai::acp_sessions::AcpSessions::as_ref(app).contains(&conversation.id())
+            })
+    }
+
+    /// Redraws once a second while a local agent's turn runs, so its elapsed time keeps counting.
+    fn start_local_agent_tick(&mut self, ctx: &mut ViewContext<Self>) {
+        if self.local_agent_tick_handle.is_some() || !self.is_local_agent_turn_running(ctx) {
+            return;
+        }
+        let handle = ctx.spawn(
+            async move {
+                Timer::after(Duration::from_secs(1)).await;
+            },
+            |me, _unit, ctx| {
+                me.local_agent_tick_handle = None;
+                if me.is_local_agent_turn_running(ctx) {
+                    ctx.notify();
+                    me.start_local_agent_tick(ctx);
+                }
+            },
+        );
+        self.local_agent_tick_handle = Some(handle);
     }
 
     /// Starts the periodic timer that updates the summarization UI while summarization is active.
