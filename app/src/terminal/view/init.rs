@@ -81,6 +81,7 @@ fn init_overlapping_keybindings(app: &mut AppContext) {
 
 /// Register keybindings for [`TerminalView`] actions.
 pub fn init(app: &mut AppContext) {
+    super::local_agent_picker::init(app);
     use warpui::keymap::macros::*;
 
     app.register_binding_validator::<TerminalView>(is_binding_pty_compliant);
@@ -352,6 +353,19 @@ pub fn init(app: &mut AppContext) {
         })
         .with_context_predicate(
             id!("Terminal") & !id!("IMEOpen") & id!(flags::HAS_PENDING_PROMPT_SUGGESTION),
+        ),
+        EditableBinding::new(
+            "terminal:send_failed_command_to_local_agent",
+            "Send the command that was not found to a local agent",
+            TerminalAction::SendFailedCommandToLocalAgent,
+        )
+        .with_mac_key_binding("ctrl-enter")
+        .with_linux_or_windows_key_binding("alt-shift-enter")
+        .with_context_predicate(
+            id!("Terminal")
+                & !id!("IMEOpen")
+                & id!(flags::CAN_SEND_FAILED_COMMAND_TO_LOCAL_AGENT)
+                & !id!(flags::HAS_PENDING_PROMPT_SUGGESTION),
         ),
         EditableBinding::new(
             CANCEL_COMMAND_KEYBINDING,

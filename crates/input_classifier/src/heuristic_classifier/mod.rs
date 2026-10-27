@@ -45,6 +45,15 @@ impl InputClassifier for HeuristicClassifier {
         input: ParsedTokensSnapshot,
         context: &Context,
     ) -> InputClassificationResult {
+        // Commands are named in Latin script, so input opening with a word in a CJK script is a
+        // sentence. The word heuristics below count English words only and never see one.
+        if starts_with_cjk_word(input.buffer_text.as_str()) {
+            return InputClassificationResult::new(
+                InputType::AI,
+                InputClassifierDecisionSource::NaturalLanguageOneOffAllowlist,
+            );
+        }
+
         let word_tokens = parse_query_into_tokens(input.buffer_text.as_str());
         let total_word_token_count = word_tokens.len();
 
@@ -103,6 +112,24 @@ impl InputClassifier for HeuristicClassifier {
         )
         .await)
     }
+}
+
+/// Whether the first word of `text` is written in a CJK script.
+fn starts_with_cjk_word(text: &str) -> bool {
+    text.split_whitespace()
+        .next()
+        .is_some_and(|word| word.chars().any(is_cjk))
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3040}'..='\u{30FF}' // Hiragana, Katakana
+            | '\u{3400}'..='\u{4DBF}' // CJK Extension A
+            | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+            | '\u{AC00}'..='\u{D7AF}' // Hangul syllables
+            | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
+    )
 }
 
 /// Given some input text and current input type, return what type of input we think it is

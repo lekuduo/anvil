@@ -1,8 +1,12 @@
 use warp_core::settings::Setting;
+use warp_core::ui::Icon;
+use warp_core::ui::theme::color::internal_colors;
 use warpui::elements::{
-    Border, Clipped, Container, DropTarget, Element, Flex, Hoverable, ParentElement, SavePosition,
-    Stack,
+    Border, Clipped, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, DropTarget,
+    Element, Flex, Hoverable, ParentElement, Radius, SavePosition, Stack, Text,
 };
+use warpui::keymap::Keystroke;
+use warpui::platform::Cursor;
 use warpui::presenter::ChildView;
 use warpui::{AppContext, SingletonEntity};
 
@@ -12,6 +16,7 @@ use super::common::{
     wrap_input_with_terminal_padding_and_focus_handler,
 };
 use super::{Input, InputAction, InputDropTargetData};
+use crate::ai::blocklist::agent_view::shortcuts::render_keystroke_with_color_overrides;
 use crate::appearance::Appearance;
 use crate::context_chips::spacing;
 use crate::features::FeatureFlag;
@@ -22,6 +27,63 @@ use crate::terminal::settings::TerminalSettings;
 use crate::terminal::view::TerminalAction;
 
 impl Input {
+    /// A button offering `command` — natural language that went to the shell — to a local agent.
+    fn render_send_failed_command_button(
+        &self,
+        command: &str,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let theme = appearance.theme();
+        let font = appearance.ui_font_family();
+        let label = format!(
+            "Send '{}' to agent",
+            crate::terminal::input::message_bar::truncated_command_for_block(command)
+        );
+        let keystroke = Keystroke {
+            ctrl: cfg!(target_os = "macos"),
+            alt: !cfg!(target_os = "macos"),
+            shift: !cfg!(target_os = "macos"),
+            key: "enter".to_owned(),
+            ..Default::default()
+        };
+        let content = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_spacing(8.)
+            .with_child(
+                ConstrainedBox::new(
+                    Icon::Agent
+                        .to_warpui_icon(theme.main_text_color(theme.surface_2()))
+                        .finish(),
+                )
+                .with_width(14.)
+                .with_height(14.)
+                .finish(),
+            )
+            .with_child(
+                Text::new_inline(label, font, 13.)
+                    .with_color(theme.main_text_color(theme.surface_2()).into_solid())
+                    .finish(),
+            )
+            .with_child(render_keystroke_with_color_overrides(&keystroke, None, None, app))
+            .finish();
+        let surface = theme.surface_2();
+        let hover = internal_colors::fg_overlay_2(theme);
+        Hoverable::new(self.send_failed_command_mouse_state.clone(), move |state| {
+            Container::new(content)
+                .with_horizontal_padding(10.)
+                .with_vertical_padding(6.)
+                .with_background(if state.is_hovered() { hover } else { surface })
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
+                .finish()
+        })
+        .with_cursor(Cursor::PointingHand)
+        .on_click(|ctx, _, _| {
+            ctx.dispatch_typed_action(TerminalAction::SendFailedCommandToLocalAgent);
+        })
+        .finish()
+    }
+
     /// Renders the terminal mode input when `FeatureFlag::AgentView` is enabled and there is no
     /// active agent view.
     pub(super) fn render_terminal_input(&self, app: &AppContext) -> Box<dyn Element> {
@@ -46,6 +108,17 @@ impl Input {
         {
             column.add_child(
                 Container::new(banner)
+                    .with_margin_top(spacing::UDI_CHIP_MARGIN)
+                    .finish(),
+            );
+        }
+
+        if let Some(command) = crate::terminal::view::context_menu::failed_command_for_local_agent(
+            &model,
+            &self.buffer_text(app),
+        ) {
+            column.add_child(
+                Container::new(self.render_send_failed_command_button(&command, appearance, app))
                     .with_margin_top(spacing::UDI_CHIP_MARGIN)
                     .finish(),
             );

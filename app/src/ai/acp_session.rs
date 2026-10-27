@@ -268,7 +268,7 @@ fn title_from_question(current: &str, question: &str) -> Option<String> {
 /// This is the name the command line accepts rather than the title shown in
 /// the conversation, so a record written here reads the same as what a user
 /// would type and survives a change to how the agent is presented.
-fn harness_name(harness: Harness) -> String {
+pub(crate) fn harness_name(harness: Harness) -> String {
     <Harness as clap::ValueEnum>::to_possible_value(&harness)
         .map(|value| value.get_name().to_owned())
         .unwrap_or_default()

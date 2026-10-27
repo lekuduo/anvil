@@ -1145,6 +1145,10 @@ pub enum Event {
         conversation_id: Option<AIConversationId>,
         origin: AgentViewEntryOrigin,
     },
+    /// Natural language was submitted in the terminal; the user picks which local agent takes it.
+    ChooseLocalAgent {
+        prompt: String,
+    },
     EnterCloudAgentView {
         initial_prompt: Option<String>,
     },
@@ -1818,6 +1822,7 @@ pub struct Input {
     universal_developer_input_button_bar: ViewHandle<UniversalDeveloperInputButtonBar>,
 
     terminal_input_message_bar: ViewHandle<TerminalInputMessageBar>,
+    send_failed_command_mouse_state: MouseStateHandle,
 
     agent_input_footer: ViewHandle<AgentInputFooter>,
     prompt_suggestions_view: ViewHandle<PromptSuggestionsView>,
@@ -4154,6 +4159,7 @@ impl Input {
             menu_positioning_provider,
             universal_developer_input_button_bar,
             terminal_input_message_bar,
+            send_failed_command_mouse_state: MouseStateHandle::default(),
             prompt_render_helper,
             prompt_type: current_prompt,
             ai_controller,
@@ -6471,6 +6477,40 @@ impl Input {
 
     /// Whether the conversation this input addresses is held by a local
     /// agent — running now, or recorded and resumed on the next question.
+    /// The input, when it was detected as natural language in the terminal of a build whose agents
+    /// are local ones. Warp's own agent is not there to take it, so a local agent is offered.
+    fn natural_language_for_local_agent(&self, app: &AppContext) -> Option<String> {
+        if ChannelState::channel() != Channel::Oss
+            || self.agent_view_controller.as_ref(app).is_active()
+            || !self.ai_input_model.as_ref(app).is_ai_input_enabled()
+        {
+            return None;
+        }
+        let prompt = self.editor.as_ref(app).buffer_text(app).trim().to_owned();
+        (!prompt.is_empty()).then_some(prompt)
+    }
+
+    /// Starts `harness` to answer `prompt`, and clears the input it was typed in.
+    pub(crate) fn start_local_agent_with_prompt(
+        &mut self,
+        harness: warp_cli::agent::Harness,
+        prompt: String,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let Some(launch) = crate::ai::acp_session::acp_launch_for(harness) else {
+            return;
+        };
+        self.editor.update(ctx, |editor, ctx| editor.clear_buffer(ctx));
+        self.start_acp_agent(
+            &launch,
+            Some(prompt),
+            AgentViewEntryOrigin::Input {
+                was_prompt_autodetected: true,
+            },
+            ctx,
+        );
+    }
+
     fn is_held_by_local_agent(&self, app: &AppContext) -> bool {
         self.agent_view_controller.as_ref(app).is_active()
             && self
@@ -14126,6 +14166,8 @@ impl Input {
             // the detected input mode: the user started it explicitly, so
             // everything typed afterwards is addressed to it rather than to
             // the shell.
+        } else if let Some(prompt) = self.natural_language_for_local_agent(ctx) {
+            ctx.emit(Event::ChooseLocalAgent { prompt });
         } else if FeatureFlag::AgentMode.is_enabled()
             && AISettings::as_ref(ctx).is_any_ai_enabled(ctx)
             && (self.ai_input_model.as_ref(ctx).is_ai_input_enabled()

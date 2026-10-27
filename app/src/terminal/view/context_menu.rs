@@ -545,6 +545,91 @@ impl TerminalView {
     }
 }
 
+impl TerminalView {
+    /// Offers the local agents for natural language typed in the terminal, in a card above the
+    /// input with the one picked last time selected.
+    pub(super) fn show_local_agent_menu(&mut self, prompt: String, ctx: &mut ViewContext<Self>) {
+        use super::local_agent_picker::{LocalAgentPicker, LocalAgentPickerEvent};
+
+        let last = last_local_agent(ctx);
+        let picker = ctx.add_typed_action_view(|_| LocalAgentPicker::new(prompt, last));
+        ctx.subscribe_to_view(&picker, |me, _, event, ctx| {
+            me.local_agent_picker = None;
+            match event {
+                LocalAgentPickerEvent::Chosen { harness, prompt } => {
+                    remember_local_agent(*harness, ctx);
+                    let (harness, prompt) = (*harness, prompt.clone());
+                    me.input.update(ctx, |input, ctx| {
+                        input.start_local_agent_with_prompt(harness, prompt, ctx);
+                    });
+                }
+                LocalAgentPickerEvent::Dismissed { by_escape: true } => {
+                    me.redetermine_global_focus(ctx)
+                }
+                LocalAgentPickerEvent::Dismissed { by_escape: false } => {}
+            }
+            ctx.notify();
+        });
+        // Focused once the current event is done: opened by clicking a button in the input, the
+        // click goes on to focus the input, which left the card unable to take keys.
+        let to_focus = picker.clone();
+        ctx.spawn(async {}, move |_, (), ctx| ctx.focus(&to_focus));
+        self.local_agent_picker = Some(picker);
+        ctx.notify();
+    }
+}
+
+/// The command just run, when it failed for not being a command at all and the input is empty —
+/// natural language that went to the shell. In a build whose agents are local ones, it is offered
+/// to one.
+pub(crate) fn failed_command_for_local_agent(
+    model: &crate::terminal::model::TerminalModel,
+    current_input: &str,
+) -> Option<String> {
+    if warp_core::channel::ChannelState::channel() != warp_core::channel::Channel::Oss
+        || !current_input.trim().is_empty()
+    {
+        return None;
+    }
+    let block_list = model.block_list();
+    let block_index = block_list.last_non_hidden_block_by_index()?;
+    let block = block_list.block_at(block_index)?;
+    if !block.exit_code().was_command_not_found() {
+        return None;
+    }
+    // Anything shown after it — an agent's conversation, once the command was handed to one —
+    // means it has been dealt with.
+    if block_list
+        .last_non_hidden_rich_content_block_after_block(Some(block_index))
+        .is_some()
+    {
+        return None;
+    }
+    let command = block.command_to_string().trim().to_owned();
+    (!command.is_empty()).then_some(command)
+}
+
+const LAST_LOCAL_AGENT_KEY: &str = "AnvilLastLocalAgent";
+
+/// The local agent last picked for natural language, Claude Code before any was.
+fn last_local_agent(app: &AppContext) -> Harness {
+    use warp_core::user_preferences::GetUserPreferences as _;
+    app.private_user_preferences()
+        .read_value(LAST_LOCAL_AGENT_KEY)
+        .ok()
+        .flatten()
+        .and_then(|name: String| crate::ai::acp_session::harness_from_name(&name))
+        .unwrap_or(Harness::Claude)
+}
+
+pub(super) fn remember_local_agent(harness: Harness, app: &AppContext) {
+    use warp_core::user_preferences::GetUserPreferences as _;
+    let _ = app.private_user_preferences().write_value(
+        LAST_LOCAL_AGENT_KEY,
+        crate::ai::acp_session::harness_name(harness),
+    );
+}
+
 /// The agents a fork can be carried on with.
 ///
 /// Forking is where a conversation can change hands — the point of one is

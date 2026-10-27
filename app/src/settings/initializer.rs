@@ -116,10 +116,15 @@ impl SettingsInitializer {
                 let is_existing_user = auth_state.is_onboarded() == Some(true);
                 let was_global_autodetection_enabled_for_existing_user =
                     *ai_settings.ai_autodetection_enabled_internal && is_existing_user;
+                // Anvil hands detected natural language to a local agent, which is most of what
+                // it is for, so it starts on there.
+                let is_local_only = warp_core::channel::ChannelState::channel()
+                    == warp_core::channel::Channel::Oss;
                 report_if_error!(
-                    ai_settings
-                        .nld_in_terminal_enabled_internal
-                        .set_value(was_global_autodetection_enabled_for_existing_user, ctx)
+                    ai_settings.nld_in_terminal_enabled_internal.set_value(
+                        was_global_autodetection_enabled_for_existing_user || is_local_only,
+                        ctx
+                    )
                 );
             });
         }

@@ -5,7 +5,8 @@ mod block_banner;
 pub mod block_onboarding;
 pub(crate) mod blocklist_filter;
 mod bookmarks;
-mod context_menu;
+pub(crate) mod context_menu;
+pub(crate) mod local_agent_picker;
 pub mod init;
 pub mod inline_banner;
 pub mod load_ai_conversation;
@@ -2563,6 +2564,8 @@ pub struct TerminalView {
 
     /// None iff there is no context menu open currently.
     context_menu_state: Option<ContextMenuState>,
+    /// The card offering local agents for natural language typed in the terminal, while open.
+    local_agent_picker: Option<ViewHandle<local_agent_picker::LocalAgentPicker>>,
 
     /// The search bar at the top of the terminal view.
     find_bar: ViewHandle<Find<TerminalFindModel>>,
@@ -4392,6 +4395,7 @@ impl TerminalView {
             horizontal_clipped_scroll_state: Default::default(),
             is_selecting: false,
             context_menu_state: None,
+            local_agent_picker: None,
             context_menu,
             hovered_secret: None,
             open_secret_tool_tip: None,
@@ -22482,6 +22486,9 @@ impl TerminalView {
                     );
                 }
             }
+            InputEvent::ChooseLocalAgent { prompt } => {
+                self.show_local_agent_menu(prompt.clone(), ctx);
+            }
             InputEvent::EnterAgentView {
                 initial_prompt,
                 conversation_id,
@@ -27575,6 +27582,7 @@ impl TypedActionView for TerminalView {
             | OpenInlineHistoryMenu
             | OpenModelSelector
             | ResolvePromptSuggestion(..)
+            | SendFailedCommandToLocalAgent
             | AwsBedrockLoginBanner(_)
             | AwsCliNotInstalledBanner(_)
             | ExecuteRewindFromInlineMenu { .. }
@@ -28663,6 +28671,16 @@ impl TypedActionView for TerminalView {
                     input.handle_action(&InputAction::OpenModelSelector, ctx);
                 });
             }
+            SendFailedCommandToLocalAgent => {
+                let input = self.input.as_ref(ctx).buffer_text(ctx);
+                let command = {
+                    let model = self.model.lock();
+                    context_menu::failed_command_for_local_agent(&model, &input)
+                };
+                if let Some(command) = command {
+                    self.show_local_agent_menu(command, ctx);
+                }
+            }
             ResolvePromptSuggestion(resolution) => {
                 self.resolve_passive_suggestion(*resolution, ctx);
             }
@@ -28968,6 +28986,19 @@ impl View for TerminalView {
             &mut stack,
             app,
         );
+
+        if let Some(picker) = &self.local_agent_picker {
+            stack.add_positioned_overlay_child(
+                ChildView::new(picker).finish(),
+                OffsetPositioning::offset_from_save_position_element(
+                    self.input.as_ref(app).editor_save_position_id(),
+                    vec2f(0., -6.),
+                    PositionedElementOffsetBounds::WindowByPosition,
+                    PositionedElementAnchor::TopLeft,
+                    ChildAnchor::BottomLeft,
+                ),
+            );
+        }
 
         match &self.context_menu_state.map(|c| c.menu_type) {
             Some(ContextMenuType::BlockList { menu_source }) => match menu_source {
@@ -29463,6 +29494,15 @@ impl View for TerminalView {
 
         if AISettings::as_ref(app).is_any_ai_enabled(app) {
             context.set.insert(flags::IS_ANY_AI_ENABLED);
+        }
+
+        if context_menu::failed_command_for_local_agent(
+            &model_lock,
+            &self.input.as_ref(app).buffer_text(app),
+        )
+        .is_some()
+        {
+            context.set.insert(flags::CAN_SEND_FAILED_COMMAND_TO_LOCAL_AGENT);
         }
 
         if self.current_repo_path.is_some() {

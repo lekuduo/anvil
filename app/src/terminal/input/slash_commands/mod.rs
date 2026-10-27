@@ -467,6 +467,110 @@ impl Input {
     ///
     /// Returns `true` if execution was 'handled' (whether or not it resulted in success or failure).
     #[allow(clippy::too_many_arguments)]
+    /// Starts `launch` as a local agent in a new conversation and shows it.
+    ///
+    /// `initial_prompt` is asked as the conversation's first question, for an
+    /// agent started to answer something the user already typed.
+    pub(crate) fn start_acp_agent(
+        &mut self,
+        launch: &crate::ai::acp_session::AcpLaunch,
+        initial_prompt: Option<String>,
+        origin: AgentViewEntryOrigin,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        fn show_error_toast(message: String, ctx: &mut ViewContext<Input>) {
+            let window_id = ctx.window_id();
+            ToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
+                toast_stack.add_ephemeral_toast(DismissibleToast::error(message), window_id, ctx);
+            });
+        }
+
+        let agent_command = launch.command.clone();
+        log::info!(
+            "starting an ACP agent: {agent_command} env={:?}",
+            launch.env
+        );
+        let cwd = self.acp_working_directory(ctx);
+        let terminal_surface_id = self.terminal_view_id;
+        // The conversation comes first so the agent renders into a
+        // task that exists; actions naming an unknown task are dropped.
+        let Some((conversation_id, task_id, warp_task_id)) =
+            crate::ai::acp_session::open_conversation(terminal_surface_id, ctx)
+        else {
+            show_error_toast(
+                "Could not open a conversation for the agent".to_owned(),
+                ctx,
+            );
+            return;
+        };
+
+        let stream_id = crate::ai::blocklist::ResponseStreamId::for_acp_session();
+        // Warp ties agent output to an exchange, which a request
+        // creates. The agent is that request here, so one is opened
+        // with no inputs — the same way a shared session does when
+        // replaying output it did not ask for.
+        self.ai_controller.update(ctx, |controller, ctx| {
+            controller.open_acp_exchange(
+                conversation_id,
+                warp_task_id.clone(),
+                stream_id.clone(),
+                None,
+                ctx,
+            );
+        });
+        let controller = self.ai_controller.clone();
+
+        match crate::ai::acp_session::AcpSessionModel::spawn_agent(
+            launch,
+            task_id,
+            /*needs_task*/ true,
+            cwd,
+            // A session started here is a new one; there is no
+            // earlier session this is continuing.
+            /*resume*/ None,
+        ) {
+            Ok(pending) => {
+                let session = ctx.add_model(|ctx| {
+                    crate::ai::acp_session::AcpSessionModel::new(
+                        pending,
+                        conversation_id,
+                        stream_id,
+                        warp_task_id,
+                        controller,
+                        terminal_surface_id,
+                        ctx,
+                    )
+                });
+                // Each agent keeps its own conversation, so starting
+                // one does not silence another already running.
+                crate::ai::acp_sessions::AcpSessions::handle(ctx)
+                    .update(ctx, |sessions, ctx| {
+                        sessions.insert(conversation_id, session.clone(), ctx)
+                    });
+
+                // The conversation is created behind the terminal, so
+                // without this the agent would be running and invisible
+                // and typing would still reach the shell.
+                ctx.emit(Event::EnterAgentView {
+                    initial_prompt: None,
+                    conversation_id: Some(conversation_id),
+                    origin,
+                });
+                // Asked once the view is showing the conversation: an exchange opened before it
+                // was entered is not shown, so the question and its answer stayed invisible.
+                if let Some(prompt) = initial_prompt {
+                    ctx.spawn(async {}, move |_, (), ctx| {
+                        session.update(ctx, |session, ctx| session.prompt(prompt, ctx));
+                    });
+                }
+            }
+            Err(error) => {
+                log::warn!("could not start the ACP agent {agent_command}: {error}");
+                show_error_toast(format!("Could not start {agent_command}: {error}"), ctx)
+            }
+        }
+    }
+
     pub(super) fn execute_slash_command(
         &mut self,
         command: &StaticCommand,
@@ -522,83 +626,12 @@ impl Input {
                             harness: Harness::Unknown,
                         });
 
-                let agent_command = launch.command.clone();
-                log::info!(
-                    "starting an ACP agent: {agent_command} env={:?}",
-                    launch.env
-                );
-                let cwd = self.acp_working_directory(ctx);
-                let terminal_surface_id = self.terminal_view_id;
-                // The conversation comes first so the agent renders into a
-                // task that exists; actions naming an unknown task are dropped.
-                let Some((conversation_id, task_id, warp_task_id)) =
-                    crate::ai::acp_session::open_conversation(terminal_surface_id, ctx)
-                else {
-                    show_error_toast(
-                        "Could not open a conversation for the agent".to_owned(),
-                        ctx,
-                    );
-                    return true;
-                };
-
-                let stream_id = crate::ai::blocklist::ResponseStreamId::for_acp_session();
-                // Warp ties agent output to an exchange, which a request
-                // creates. The agent is that request here, so one is opened
-                // with no inputs — the same way a shared session does when
-                // replaying output it did not ask for.
-                self.ai_controller.update(ctx, |controller, ctx| {
-                    controller.open_acp_exchange(
-                        conversation_id,
-                        warp_task_id.clone(),
-                        stream_id.clone(),
-                        None,
-                        ctx,
-                    );
-                });
-                let controller = self.ai_controller.clone();
-
-                match crate::ai::acp_session::AcpSessionModel::spawn_agent(
+                self.start_acp_agent(
                     &launch,
-                    task_id,
-                    /*needs_task*/ true,
-                    cwd,
-                    // A session started here is a new one; there is no
-                    // earlier session this is continuing.
-                    /*resume*/ None,
-                ) {
-                    Ok(pending) => {
-                        let session = ctx.add_model(|ctx| {
-                            crate::ai::acp_session::AcpSessionModel::new(
-                                pending,
-                                conversation_id,
-                                stream_id,
-                                warp_task_id,
-                                controller,
-                                terminal_surface_id,
-                                ctx,
-                            )
-                        });
-                        // Each agent keeps its own conversation, so starting
-                        // one does not silence another already running.
-                        crate::ai::acp_sessions::AcpSessions::handle(ctx)
-                            .update(ctx, |sessions, ctx| {
-                                sessions.insert(conversation_id, session, ctx)
-                            });
-
-                        // The conversation is created behind the terminal, so
-                        // without this the agent would be running and invisible
-                        // and typing would still reach the shell.
-                        ctx.emit(Event::EnterAgentView {
-                            initial_prompt: None,
-                            conversation_id: Some(conversation_id),
-                            origin: AgentViewEntryOrigin::SlashCommand { trigger },
-                        });
-                    }
-                    Err(error) => {
-                        log::warn!("could not start the ACP agent {agent_command}: {error}");
-                        show_error_toast(format!("Could not start {agent_command}: {error}"), ctx)
-                    }
-                }
+                    None,
+                    AgentViewEntryOrigin::SlashCommand { trigger },
+                    ctx,
+                );
             }
             SlashCommandKind::AcpFork => {
                 let Some(source_id) = self

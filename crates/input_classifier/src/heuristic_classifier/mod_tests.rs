@@ -170,3 +170,28 @@ fn test_input_detection_sources() {
         );
     });
 }
+
+#[test]
+fn a_sentence_in_a_cjk_script_is_natural_language() {
+    futures::executor::block_on(async move {
+        let classifier = HeuristicClassifier;
+        let context = Context {
+            current_input_type: InputType::Shell,
+            is_agent_follow_up: false,
+        };
+        for sentence in ["在吗", "帮我看看这个项目为什么编译失败", "これは何ですか", "안녕하세요"] {
+            let token = mock_parsed_input_token_without_descriptions(sentence);
+            assert_eq!(
+                detected_input_type(&classifier, token, &context).await,
+                InputType::AI,
+                "{sentence}"
+            );
+        }
+        // A command whose arguments are in a CJK script is still a command.
+        let token = mock_parsed_input_token("git commit -m 修复登录".to_string()).await;
+        assert_eq!(
+            detected_input_type(&classifier, token, &context).await,
+            InputType::Shell
+        );
+    });
+}
