@@ -15313,7 +15313,29 @@ impl Input {
 
     /// Sends what is in the input to the local agent as a command, if this
     /// conversation is held by one and the input is a `/` command.
+    /// Whether `name` is one of the skills of the agent holding the conversation on screen.
+    fn is_acp_skill(&self, name: &str, app: &AppContext) -> bool {
+        self.ai_context_model
+            .as_ref(app)
+            .selected_conversation_id(app)
+            .and_then(|id| crate::ai::acp_sessions::AcpSessions::as_ref(app).get(&id).cloned())
+            .is_some_and(|session| {
+                crate::ai::acp_session::is_skill_command(session.as_ref(app).harness(), name)
+            })
+    }
+
     fn send_typed_command_to_acp_session(&mut self, ctx: &mut ViewContext<Self>) -> bool {
+        // `/skills` is answered here, by listing them in the menu, rather than sent: agents keep
+        // theirs to their own terminal interface.
+        let skills_command = format!("/{}", crate::ai::acp_session::SKILLS_COMMAND);
+        if self.editor.as_ref(ctx).buffer_text(ctx).trim() == skills_command
+            && self.agent_view_controller.as_ref(ctx).is_active()
+        {
+            self.editor.update(ctx, |editor, ctx| {
+                editor.set_buffer_text(&format!("{skills_command} "), ctx);
+            });
+            return true;
+        }
         let typed = self.editor.as_ref(ctx).buffer_text(ctx).trim().to_owned();
         let Some(command) = typed.strip_prefix('/') else {
             return false;

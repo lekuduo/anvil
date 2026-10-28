@@ -449,6 +449,26 @@ impl Input {
                 self.close_slash_commands_menu(ctx);
             }
             SlashCommandsEvent::SelectedAgentCommand { name } => {
+                if name == crate::ai::acp_session::SKILLS_COMMAND {
+                    // Opens the list of skills in the same menu.
+                    self.editor.update(ctx, |editor, ctx| {
+                        editor.set_buffer_text(&format!("/{name} "), ctx);
+                    });
+                    return;
+                }
+                if self.is_acp_skill(name, ctx) {
+                    // A skill usually wants something to work on, so it is put in the input to
+                    // be finished rather than run as it is. Codex names skills with `$` and
+                    // takes them inside a prompt.
+                    let text = if name.starts_with('$') {
+                        format!("{name} ")
+                    } else {
+                        format!("/{name} ")
+                    };
+                    self.editor.update(ctx, |editor, ctx| editor.set_buffer_text(&text, ctx));
+                    self.close_slash_commands_menu(ctx);
+                    return;
+                }
                 // Picking a command runs it, as the agent's own interface does.
                 self.editor.update(ctx, |editor, ctx| {
                     editor.set_buffer_text(format!("/{name}").as_str(), ctx);

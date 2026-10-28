@@ -123,3 +123,14 @@ fn only_pausing_or_clearing_a_goal_is_sent_at_once() {
     assert_eq!(immediate_goal_action("/goal"), None);
     assert_eq!(immediate_goal_action("pause"), None);
 }
+
+#[test]
+fn skills_are_told_apart_from_an_agents_own_commands() {
+    // Codex names its skills with a `$`.
+    assert!(is_skill_command(Harness::Codex, "$imagegen"));
+    assert!(!is_skill_command(Harness::Codex, "compact"));
+    // Claude Code reports its skills beside its own commands and MCP prompts.
+    assert!(is_skill_command(Harness::Claude, "frontend-design"));
+    assert!(!is_skill_command(Harness::Claude, "compact"));
+    assert!(!is_skill_command(Harness::Claude, "mcp:github:create-issue"));
+}

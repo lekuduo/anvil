@@ -218,6 +218,30 @@ fn immediate_goal_action(text: &str) -> Option<&'static str> {
     words.next().is_none().then_some(action)
 }
 
+/// The command that lists an agent's skills. Agents keep theirs to their own terminal interface,
+/// so Anvil answers it from the commands the agent reports.
+pub(crate) const SKILLS_COMMAND: &str = "skills";
+
+/// Claude Code's own commands, which it reports in the same list as skills.
+const CLAUDE_CODE_COMMANDS: &[&str] = &[
+    "add-dir", "agents", "autocompact", "bug", "clear", "color", "compact", "config", "context",
+    "cost", "doctor", "effort", "exit", "export", "fast", "focus", "goal", "heapdump", "help",
+    "hooks", "ide", "init", "insights", "install-github-app", "list-agents", "login", "logout",
+    "mcp", "memory", "model", "output-style", "permissions", "plugin", "pr-comments",
+    "privacy-settings", "recap", "release-notes", "reload-plugins", "reload-skills", "rename",
+    "resume", "review", "rewind", "status", "statusline", "terminal-setup", "todos", "upgrade",
+    "usage", "vim",
+];
+
+/// Whether `name`, reported by `harness` as a command, is one of its skills.
+pub(crate) fn is_skill_command(harness: Harness, name: &str) -> bool {
+    match harness {
+        Harness::Codex => name.starts_with('$'),
+        Harness::Claude => !name.starts_with("mcp:") && !CLAUDE_CODE_COMMANDS.contains(&name),
+        Harness::Gemini | Harness::OpenCode | Harness::Oz | Harness::Unknown => false,
+    }
+}
+
 /// The most of a question kept as a conversation's title.
 const QUESTION_TITLE_MAX_CHARS: usize = 60;
 
@@ -1119,6 +1143,10 @@ impl AcpSessionModel {
                 entries.push((command.to_owned(), format!("{} · {current}", setting.name)));
             }
         }
+        let skill_count = self.skills().len();
+        if skill_count > 0 {
+            entries.push((SKILLS_COMMAND.to_owned(), format!("列出 {skill_count} 个 skills")));
+        }
         let taken: Vec<String> = entries.iter().map(|(name, _)| name.clone()).collect();
         entries.extend(
             self.commands
@@ -1127,6 +1155,18 @@ impl AcpSessionModel {
                 .map(|command| (command.name.clone(), command.description.clone())),
         );
         entries
+    }
+
+    /// The agent's skills, as name and description, among the commands it reports.
+    ///
+    /// The protocol does not say which commands are skills. Codex names its skills with a `$`;
+    /// Claude Code reports them beside its own commands, so those are left out by name.
+    pub(crate) fn skills(&self) -> Vec<(String, String)> {
+        self.commands
+            .iter()
+            .filter(|command| is_skill_command(self.harness, &command.name))
+            .map(|command| (command.name.clone(), command.description.clone()))
+            .collect()
     }
 
     /// The commands this agent answers to.

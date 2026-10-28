@@ -174,6 +174,18 @@ impl GuiSlashCommandDataSource {
             warp_cli::agent::Harness::Codex => WarpIcon::OpenAILogo,
             _ => WarpIcon::ClaudeLogo,
         };
+        // `/skills` lists the agent's skills, filtered by whatever follows it.
+        let skills_query = query_text
+            .strip_prefix(crate::ai::acp_session::SKILLS_COMMAND)
+            .filter(|rest| rest.is_empty() || rest.starts_with(' '));
+        if let Some(rest) = skills_query {
+            return Some(super::core::agent_menu_items(
+                rest.trim(),
+                &session.skills(),
+                icon,
+                app,
+            ));
+        }
         Some(super::core::agent_menu_items(
             query_text,
             &session.menu_entries(),
