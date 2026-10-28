@@ -9284,7 +9284,7 @@ impl TerminalView {
                 })
                 .filter(|session| session.as_ref(ctx).is_turn_running())
             {
-                session.update(ctx, |session, _| session.cancel());
+                session.update(ctx, |session, ctx| session.cancel(ctx));
                 return;
             }
 

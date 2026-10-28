@@ -491,6 +491,27 @@ impl BlocklistAIController {
                 session.update(ctx, |session, ctx| {
                     session.answer_question(&question_id, &answers, ctx);
                 });
+                // Answering a card marks the conversation in progress, as Warp's own agent then
+                // carries on. A card answered after its turn was stopped has nothing to carry on,
+                // and the conversation would read as working forever. Checked once the answer is
+                // applied, which may itself end the turn.
+                let conversation_id = *conversation_id;
+                let terminal_surface_id = me.terminal_surface_id;
+                ctx.spawn(async {}, move |_, (), ctx| {
+                    let is_running = crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
+                        .get(&conversation_id)
+                        .is_some_and(|session| session.as_ref(ctx).is_turn_running());
+                    if !is_running {
+                        BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+                            history.update_conversation_status(
+                                terminal_surface_id,
+                                conversation_id,
+                                ConversationStatus::Success,
+                                ctx,
+                            );
+                        });
+                    }
+                });
                 return;
             }
             // `FinalizedExternally` (e.g. shell exit) means the conversation status and message
@@ -2974,7 +2995,7 @@ impl BlocklistAIController {
             .get(&conversation_id)
             .cloned()
         {
-            session.update(ctx, |session, _| session.cancel());
+            session.update(ctx, |session, ctx| session.cancel(ctx));
         }
 
         // Cancel any pending auto-resume for this conversation.

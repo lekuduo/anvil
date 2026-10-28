@@ -820,7 +820,7 @@ impl AcpSessionModel {
             "active" if offers("pause") => {
                 if self.prompts_in_flight > 0 {
                     self.control_goal("pause");
-                    self.cancel();
+                    self.cancel(ctx);
                 } else {
                     self.prompt("/goal pause".to_owned(), ctx);
                 }
@@ -1204,7 +1204,7 @@ impl AcpSessionModel {
     /// protocol requires one, and the agent would otherwise wait on it — and
     /// questions asked while the agent was busy are dropped, since stopping
     /// is a request for the agent to do nothing more.
-    pub(crate) fn cancel(&mut self) {
+    pub(crate) fn cancel(&mut self, ctx: &mut ModelContext<Self>) {
         self.queued_prompts.clear();
         for (question_id, question) in self.pending_questions.drain() {
             if let PendingQuestion::Permission { .. } = question {
@@ -1218,6 +1218,12 @@ impl AcpSessionModel {
             log::warn!("could not stop the agent: {error}");
         }
         log::info!("acp turn cancelled");
+
+        // A turn opened only to show a setting has no prompt whose end would close it, and the
+        // question that would have closed it on being answered was just dropped. Left open, the
+        // conversation stays blocked and every further ctrl-c lands here again. Closing it reaches
+        // into the controller, which may be the caller, so it waits until that update is done.
+        ctx.spawn(async {}, |session, (), ctx| session.end_turn_if_idle(ctx));
     }
 
     /// Lets views showing this agent's state, such as the footer's model chip,
