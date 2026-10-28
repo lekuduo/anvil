@@ -3484,9 +3484,14 @@ impl TerminalView {
                     let has_existing_lrc_block =
                         me.has_existing_lrc_agent_view_block(*conversation_id);
 
+                    // A conversation with content but no entry in this pane — one opened from
+                    // the conversation list, or restored without its entry — would otherwise be
+                    // left reachable only from that list once the view is left.
+                    let lacks_entry_here = !was_new
+                        && !me.has_agent_view_entry_block(*conversation_id);
                     let should_insert = (!me
                         .last_visible_item_is_agent_view_block_for_conversation(*conversation_id)
-                        && (has_init_steps || was_modified)
+                        && (has_init_steps || was_modified || lacks_entry_here)
                         && !is_exit_due_to_user_takeover_of_lrc
                         && !has_existing_lrc_block)
                         // If the agent view was entered via accepting a 'new conversation
@@ -22994,6 +22999,15 @@ impl TerminalView {
 
     /// Returns true when there exists an AgentViewBlock with origin LongRunningCommand that matches
     /// the given conversation id.
+    /// Whether this pane's block list has an entry for `conversation_id`.
+    fn has_agent_view_entry_block(&self, conversation_id: AIConversationId) -> bool {
+        self.rich_content_views.iter().any(|content| {
+            content
+                .agent_view_entry_metadata()
+                .is_some_and(|metadata| metadata.conversation_id == conversation_id)
+        })
+    }
+
     fn has_existing_lrc_agent_view_block(&self, conversation_id: AIConversationId) -> bool {
         self.rich_content_views.iter().any(|content| {
             content.agent_view_entry_metadata().is_some_and(|metadata| {
