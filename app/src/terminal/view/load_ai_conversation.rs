@@ -248,6 +248,13 @@ impl TerminalView {
         }
 
         let target_dir = match cloud_conversation {
+            // A conversation held by a local agent goes on in the directory that agent works in,
+            // which is not necessarily where the pane that started it was.
+            CloudConversationData::Oz(conversation)
+                if let Some(dir) = crate::ai::acp_session_store::working_directory(&conversation.id()) =>
+            {
+                Some(dir.to_string_lossy().into_owned())
+            }
             CloudConversationData::Oz(conversation) => {
                 conversation.initial_working_directory().or_else(|| {
                     conversation

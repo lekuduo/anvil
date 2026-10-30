@@ -121,6 +121,16 @@ pub(crate) fn harness_of(conversation_id: &AIConversationId) -> Option<String> {
         .map(|record| record.harness.clone())
 }
 
+/// The directory the agent holding `conversation_id` works in, if one was recorded.
+pub(crate) fn working_directory(conversation_id: &AIConversationId) -> Option<PathBuf> {
+    RECORDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_or_insert_with(read_file)
+        .get(&conversation_id.to_string())
+        .map(|record| record.cwd.clone())
+}
+
 /// Drops the record for `conversation_id`.
 ///
 /// Used when resuming is refused: a session the agent no longer has would be

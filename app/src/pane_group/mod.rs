@@ -6578,10 +6578,16 @@ impl PaneGroup {
             }
         };
 
-        // Get the initial working directory from the restored conversation.
-        let startup_directory = restoration
-            .initial_working_directory()
-            .map(PathBuf::from)
+        // Get the initial working directory from the restored conversation, or from the local
+        // agent that holds it, which keeps working where it was started.
+        let agent_directory = match &restoration {
+            ConversationRestorationInNewPaneType::Historical { conversation, .. } => {
+                crate::ai::acp_session_store::working_directory(&conversation.id())
+            }
+            _ => None,
+        };
+        let startup_directory = agent_directory
+            .or_else(|| restoration.initial_working_directory().map(PathBuf::from))
             .filter(|path| path.is_dir());
 
         let uuid = Uuid::new_v4();

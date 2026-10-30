@@ -5419,6 +5419,44 @@ impl Workspace {
 
     /// Finds the pane containing a terminal viewing the given ambient agent conversation,
     /// returning None if the ambient conversation is not open in any tab.
+    /// A terminal pane in this window in the directory `conversation_id` works in, that is free to
+    /// take it: not running a command and not showing an agent.
+    fn idle_terminal_for_conversation(
+        &self,
+        conversation_id: AIConversationId,
+        ctx: &AppContext,
+    ) -> Option<PaneViewLocator> {
+        let directory = crate::ai::acp_session_store::working_directory(&conversation_id)
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .or_else(|| {
+                BlocklistAIHistoryModel::as_ref(ctx)
+                    .get_conversation_metadata(&conversation_id)
+                    .and_then(|metadata| metadata.initial_working_directory.clone())
+            })?;
+        let directory = directory.trim_end_matches('/');
+        self.tabs.iter().find_map(|tab| {
+            let pane_group = tab.pane_group.as_ref(ctx);
+            pane_group.visible_pane_ids().into_iter().find_map(|pane_id| {
+                let terminal_view = pane_group.terminal_view_from_pane_id(pane_id, ctx)?;
+                let terminal_view = terminal_view.as_ref(ctx);
+                let is_free = !terminal_view.agent_view_controller().as_ref(ctx).is_active()
+                    && !terminal_view
+                        .model
+                        .lock()
+                        .block_list()
+                        .active_block()
+                        .is_active_and_long_running();
+                let is_in_directory = terminal_view
+                    .pwd()
+                    .is_some_and(|pwd| pwd.trim_end_matches('/') == directory);
+                (is_free && is_in_directory).then_some(PaneViewLocator {
+                    pane_group_id: tab.pane_group.id(),
+                    pane_id,
+                })
+            })
+        })
+    }
+
     fn find_pane_with_ambient_agent_conversation(
         &self,
         task_id: AmbientAgentTaskId,
@@ -13536,6 +13574,16 @@ impl Workspace {
                 }
                 return;
             }
+        }
+
+        // A terminal already sitting in the directory the conversation works in is where it
+        // left off; carrying on there keeps its shell and history rather than opening a stranger.
+        if matches!(restore_layout, None | Some(RestoreConversationLayout::NewTab))
+            && let Some(locator) = self.idle_terminal_for_conversation(conversation_id, ctx)
+        {
+            self.focus_pane(locator, ctx);
+            self.restore_conversation_in_active_pane(conversation_id, ctx);
+            return;
         }
 
         // Determine effective layout: use provided layout or fall back to setting
