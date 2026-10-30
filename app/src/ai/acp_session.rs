@@ -218,6 +218,9 @@ fn immediate_goal_action(text: &str) -> Option<&'static str> {
     words.next().is_none().then_some(action)
 }
 
+/// How long an agent producing output on its own must be quiet before its exchange is closed.
+const UNSOLICITED_TURN_QUIET: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// The command that lists an agent's skills. Agents keep theirs to their own terminal interface,
 /// so Anvil answers it from the commands the agent reports.
 pub(crate) const SKILLS_COMMAND: &str = "skills";
@@ -497,6 +500,13 @@ pub(crate) struct AcpSessionModel {
     turn_open: bool,
     /// Questions asked while a turn was running, sent as turns end.
     queued_prompts: VecDeque<QueuedPrompt>,
+    /// Whether the open exchange holds output the agent produced on its own, after the turn it
+    /// was asked for had ended — a background task finishing, say. Nothing reports the end of
+    /// such work, so the exchange is closed once the agent has been quiet for a while.
+    unsolicited_turn: bool,
+    /// Counts the agent's unsolicited output, so a quiet-period close can tell whether more
+    /// arrived after it was scheduled.
+    unsolicited_generation: u64,
     /// Whether the agent accepts a follow-up into a running turn. One that
     /// does is sent questions asked mid-turn at once rather than after.
     steering: bool,
@@ -611,6 +621,8 @@ impl AcpSessionModel {
             pending_questions: HashMap::new(),
             turn_open: pending.exchange_open,
             queued_prompts: VecDeque::new(),
+            unsolicited_turn: false,
+            unsolicited_generation: 0,
             steering: false,
             prompts_in_flight: 0,
             pending_steers: VecDeque::new(),
@@ -738,7 +750,31 @@ impl AcpSessionModel {
         });
     }
 
+    /// Closes an exchange holding unsolicited output once the agent has produced nothing more
+    /// for a few seconds.
+    fn close_unsolicited_turn_when_quiet(&mut self, ctx: &mut ModelContext<Self>) {
+        self.unsolicited_generation += 1;
+        let generation = self.unsolicited_generation;
+        ctx.spawn(
+            async { warpui::r#async::Timer::after(UNSOLICITED_TURN_QUIET).await },
+            move |session, _, ctx| {
+                if session.unsolicited_turn
+                    && session.unsolicited_generation == generation
+                    && session.prompts_in_flight == 0
+                {
+                    session.close_turn(ctx);
+                    session.start_next_queued_turn(ctx);
+                }
+            },
+        );
+    }
+
     fn queue_or_start(&mut self, prompt: QueuedPrompt, ctx: &mut ModelContext<Self>) {
+        // A question asked while the agent finishes something on its own is not waiting on a
+        // turn of the user's: that exchange is closed and the question starts its own.
+        if self.unsolicited_turn && self.prompts_in_flight == 0 {
+            self.close_turn(ctx);
+        }
         // A command is the agent's to run between turns; sent into one, it
         // would be read as words.
         if self.steering
@@ -942,6 +978,7 @@ impl AcpSessionModel {
         // Closing an exchange that was never opened is reported as a missing
         // request, which is noise rather than a problem: a session attached to
         // a conversation that already has its messages has no turn to end.
+        self.unsolicited_turn = false;
         if !self.turn_open {
             return;
         }
@@ -951,6 +988,44 @@ impl AcpSessionModel {
         self.controller.update(ctx, |controller, ctx| {
             controller.close_acp_exchange(conversation_id, &stream_id, ctx);
         });
+    }
+
+    /// Moves the session to the pane now showing its conversation.
+    ///
+    /// A session outlives the pane it started in: closing a window leaves the
+    /// agent running, and its conversation is restored into a new pane. Left
+    /// pointing at the old one, the cards it shows land where nobody can
+    /// answer them, and the turn waiting on them blocks everything after.
+    pub(crate) fn rebind(
+        &mut self,
+        controller: warpui::ModelHandle<crate::ai::blocklist::BlocklistAIController>,
+        terminal_surface_id: EntityId,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        if self.terminal_surface_id == terminal_surface_id {
+            return;
+        }
+        log::info!("acp session for {:?} moved to a new pane", self.conversation_id);
+        // Questions shown in the old pane cannot be answered from the new one.
+        // A permission the agent is waiting on is refused rather than left to
+        // hang its turn; a setting is simply asked again when wanted.
+        for (question_id, question) in self.pending_questions.drain() {
+            if let PendingQuestion::Permission { .. } = question {
+                let _ = self.session.send(SessionCommand::AnswerPermission {
+                    question_id,
+                    chosen_index: usize::MAX,
+                });
+            }
+        }
+        self.close_turn(ctx);
+        self.controller = controller;
+        self.terminal_surface_id = terminal_surface_id;
+        // Output still to come from a running prompt opens a turn in the new
+        // pane as it arrives.
+        if self.prompts_in_flight == 0 {
+            self.start_next_queued_turn(ctx);
+        }
+        self.announce_change(ctx);
     }
 
     /// Hands the user's answer to a question back to the agent.
@@ -1343,6 +1418,16 @@ impl AcpSessionModel {
             // at a level that is on by default buries everything else.
             SessionEvent::Actions(actions) => {
                 log::trace!("acp session actions: {actions:?}");
+                // Output with no turn open would be refused by the conversation and lost, and
+                // leave it in a state it does not recover from; it gets an exchange of its own.
+                if !self.turn_open {
+                    log::info!("acp agent output arrived with no turn open; opening one for it");
+                    self.open_turn(None, ctx);
+                    self.unsolicited_turn = true;
+                }
+                if self.unsolicited_turn {
+                    self.close_unsolicited_turn_when_quiet(ctx);
+                }
                 self.apply_actions(actions, ctx)
             }
             SessionEvent::PermissionRequested {

@@ -113,7 +113,7 @@ use crate::ai::blocklist::context_model::AttachmentType;
 #[cfg(feature = "agent_mode_debug")]
 use crate::ai::blocklist::diff_types::FileDiff;
 use crate::ai::blocklist::inline_action::ask_user_question_view::{
-    self, AskUserQuestionView, AskUserQuestionViewEvent,
+    self, AskUserQuestionView, AskUserQuestionViewAction, AskUserQuestionViewEvent,
 };
 use crate::ai::blocklist::inline_action::aws_bedrock_credentials_error::{
     AwsBedrockCredentialsErrorEvent, AwsBedrockCredentialsErrorView,
@@ -5043,6 +5043,30 @@ impl AIBlock {
             // Else, delegate focus back to the terminal view.
             ctx.emit(AIBlockEvent::FocusTerminal);
         }
+    }
+
+    /// Answers the question card waiting on the user with its highlighted
+    /// option, as Enter on the card itself would. Returns whether one was
+    /// waiting.
+    pub fn answer_pending_question(&self, ctx: &mut ViewContext<Self>) -> bool {
+        let pending_action_id = self
+            .action_model
+            .as_ref(ctx)
+            .get_pending_action(ctx)
+            .map(|action| action.id.clone());
+        let Some(view) = self.ask_user_question_view.clone().filter(|view| {
+            pending_action_id.as_ref().is_some_and(|id| {
+                let view = view.as_ref(ctx);
+                view.action_id() == id && view.is_editing()
+            })
+        }) else {
+            return false;
+        };
+        ctx.focus(&view);
+        view.update(ctx, |view, ctx| {
+            view.handle_action(&AskUserQuestionViewAction::EnterPressed, ctx)
+        });
+        true
     }
 
     pub fn focus_subview_if_necessary(&self, ctx: &mut ViewContext<Self>) -> bool {

@@ -22491,6 +22491,20 @@ impl TerminalView {
                     );
                 }
             }
+            InputEvent::AnswerPendingAgentQuestion => {
+                let ai_blocks: Vec<_> = self
+                    .rich_content_views
+                    .iter()
+                    .rev()
+                    .filter_map(|rich_content| rich_content.ai_block_metadata())
+                    .map(|metadata| metadata.ai_block_handle.clone())
+                    .collect();
+                for ai_block in ai_blocks {
+                    if ai_block.update(ctx, |ai_block, ctx| ai_block.answer_pending_question(ctx)) {
+                        break;
+                    }
+                }
+            }
             InputEvent::ChooseLocalAgent { prompt } => {
                 self.show_local_agent_menu(prompt.clone(), ctx);
             }

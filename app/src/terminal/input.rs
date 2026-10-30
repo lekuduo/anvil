@@ -1145,6 +1145,9 @@ pub enum Event {
         conversation_id: Option<AIConversationId>,
         origin: AgentViewEntryOrigin,
     },
+    /// Enter on an empty input in a local agent's conversation: answers the
+    /// question card the agent is waiting on, if one is shown.
+    AnswerPendingAgentQuestion,
     /// Natural language was submitted in the terminal; the user picks which local agent takes it.
     ChooseLocalAgent {
         prompt: String,
@@ -6464,9 +6467,7 @@ impl Input {
         else {
             return false;
         };
-        let Some(session) = crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
-            .get(&conversation_id)
-            .cloned()
+        let Some(session) = self.held_acp_session(conversation_id, ctx)
         else {
             return false;
         };
@@ -15352,9 +15353,7 @@ impl Input {
         };
         // A restored conversation's agent is started on the first thing
         // addressed to it, a command as much as a question.
-        let session = match crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
-            .get(&conversation_id)
-            .cloned()
+        let session = match self.held_acp_session(conversation_id, ctx)
         {
             Some(session) => session,
             None => match self.reattach_acp_session(conversation_id, ctx) {
@@ -15404,10 +15403,27 @@ impl Input {
         else {
             return false;
         };
-        let session = match crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
-            .get(&conversation_id)
-            .cloned()
-        {
+        let held_session = self.held_acp_session(conversation_id, ctx);
+        if held_session.is_none() && !crate::ai::acp_session_store::is_recorded(&conversation_id) {
+            return false;
+        }
+
+        let prompt = self.editor.as_ref(ctx).buffer_text(ctx).trim().to_owned();
+        let has_attachments = !self
+            .ai_context_model
+            .as_ref(ctx)
+            .pending_attachments()
+            .is_empty();
+        // An empty submission is not a question: sending it would start a
+        // turn the agent has nothing to answer, and letting it fall through
+        // would run an empty shell command. It answers the card the agent is
+        // waiting on, if any, as Enter on the card would.
+        if prompt.is_empty() && !has_attachments {
+            ctx.emit(Event::AnswerPendingAgentQuestion);
+            return true;
+        }
+
+        let session = match held_session {
             Some(session) => session,
             // A conversation restored from an earlier run of Warp has its
             // messages but not the agent that produced them. Reaching it is
@@ -15419,18 +15435,6 @@ impl Input {
                 None => return false,
             },
         };
-
-        let prompt = self.editor.as_ref(ctx).buffer_text(ctx).trim().to_owned();
-        let has_attachments = !self
-            .ai_context_model
-            .as_ref(ctx)
-            .pending_attachments()
-            .is_empty();
-        // An empty submission is a stray keypress rather than a question, and
-        // sending it would start a turn the agent has nothing to answer.
-        if prompt.is_empty() && !has_attachments {
-            return false;
-        }
 
         // The agent runs on this machine, so files are passed by path and
         // images, which may exist only in memory, by content.
@@ -15463,6 +15467,24 @@ impl Input {
         });
         ctx.emit(Event::ExecuteAIQuery);
         true
+    }
+
+    /// The agent session holding `conversation_id`, moved to this pane if it
+    /// was last bound to another, such as one in a window since closed.
+    fn held_acp_session(
+        &self,
+        conversation_id: AIConversationId,
+        ctx: &mut ViewContext<Self>,
+    ) -> Option<warpui::ModelHandle<crate::ai::acp_session::AcpSessionModel>> {
+        let session = crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
+            .get(&conversation_id)
+            .cloned()?;
+        let controller = self.ai_controller.clone();
+        let terminal_surface_id = self.terminal_view_id;
+        session.update(ctx, |session, ctx| {
+            session.rebind(controller, terminal_surface_id, ctx)
+        });
+        Some(session)
     }
 
     /// Starts the agent a restored conversation was last held with, so it can
