@@ -14147,6 +14147,11 @@ impl Workspace {
             "fork: source={conversation_id:?} transcript={:?} chars, destination={destination:?}",
             acp_transcript.as_ref().map(|t| t.len())
         );
+        // Task ids are unique across local storage, so a fork that kept the
+        // source's ids would take its tasks over when saved, leaving the
+        // source empty and then discarded. They are kept only for a fork bound
+        // to a server-side one, whose tasks carry those ids.
+        let preserve_task_ids = server_forked_conversation_id.is_some();
         let fork_result = history_model.update(ctx, |history_model, ctx| {
             if let Some(fork_from) = fork_from_exchange {
                 history_model.fork_conversation_at_exchange(
@@ -14161,7 +14166,7 @@ impl Workspace {
                 history_model.fork_conversation(
                     &source_conversation,
                     FORK_PREFIX,
-                    true, /* preserve_task_ids */
+                    preserve_task_ids,
                     None,
                     ctx,
                 )
@@ -14474,8 +14479,14 @@ impl Workspace {
         ctx: &mut ViewContext<Self>,
     ) {
         // The source's agent may have been started in another pane, so this
-        // asks the application rather than whichever pane is focused.
-        if !crate::ai::acp_sessions::AcpSessions::as_ref(ctx).contains(&source_conversation_id) {
+        // asks the application rather than whichever pane is focused. A
+        // conversation reopened from the list has its agent started only on
+        // the next question, so a recorded session counts as held too.
+        let source_is_held = crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
+            .contains(&source_conversation_id)
+            || crate::ai::acp_session_store::is_recorded(&source_conversation_id);
+        if !source_is_held {
+            log::info!("fork: {source_conversation_id:?} is not held by a local agent");
             return;
         }
         let Some(launch) = crate::ai::acp_session::acp_launch_for(harness) else {
