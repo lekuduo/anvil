@@ -30,6 +30,9 @@ use warpui::{
 };
 
 use super::inline_action_icons::{self, icon_size};
+use super::subagent_card::{
+    GroupMember, SubagentProgress, SubagentState, render_subagent_segment,
+};
 use crate::ai::agent::conversation::ConversationStatus;
 use crate::ai::agent::{
     AIAgentActionId, AIAgentActionResult, AIAgentActionResultType, AIAgentActionType,
@@ -361,6 +364,12 @@ pub struct RequestedCommandView {
     // Right-click context menu for MCP JSON tree rows (Copy / Copy JSON items).
     mcp_context_menu: ViewHandle<Menu<RequestedCommandViewAction>>,
     mcp_context_menu_open: bool,
+    /// Whether a redraw is scheduled to move a running subagent's clock on.
+    subagent_clock_scheduled: bool,
+    /// Whether this view saw its subagent run, as opposed to restoring one that had finished.
+    /// Only a run seen from its start is timed for estimating later runs.
+    subagent_seen_running: bool,
+    subagent_duration_recorded: bool,
     // The SavePosition anchor ID of the row that was last right-clicked, used
     // to position the context menu below the correct row.
     mcp_context_menu_anchor_id: Option<String>,
@@ -621,6 +630,9 @@ impl RequestedCommandView {
             mcp_content_selection_handle: SelectionHandle::default(),
             mcp_content_selected_text: Arc::new(std::sync::RwLock::new(None)),
             mcp_request: None,
+            subagent_clock_scheduled: false,
+            subagent_seen_running: false,
+            subagent_duration_recorded: false,
             mcp_request_tree_state: Default::default(),
             mcp_response_tree_state: Default::default(),
             mcp_scroll_state: Default::default(),
@@ -1146,6 +1158,113 @@ impl RequestedCommandView {
         self.mcp_request = Some(McpRequest { args });
     }
 
+    /// The progress of the subagent this call started, if it started one.
+    fn subagent_progress(&self) -> Option<SubagentProgress> {
+        self.mcp_request
+            .as_ref()
+            .and_then(|request| SubagentProgress::from_args(&request.args))
+    }
+
+    fn subagent_state(&self, progress: &SubagentProgress, app: &AppContext) -> SubagentState {
+        SubagentState::from_parts(
+            progress,
+            self.action_model
+                .as_ref(app)
+                .get_action_status(&self.action_id)
+                .as_ref(),
+            self.is_agent_working(app),
+        )
+    }
+
+    /// Whether the agent of this call's conversation is still at work, which may be long after
+    /// this reply finished streaming.
+    fn is_agent_working(&self, app: &AppContext) -> bool {
+        self.block_model.status(app).is_streaming()
+            || self
+                .block_model
+                .conversation(app)
+                .is_some_and(|conversation| conversation.status().is_in_progress())
+    }
+
+    /// The subagents started together with this one — those whose calls sit next to its
+    /// call in the reply — and where this one falls among them.
+    fn subagent_group(&self, app: &AppContext) -> Option<(Vec<GroupMember>, usize)> {
+        let output = self.block_model.status(app).output_to_render()?;
+        let output = output.get();
+        let is_agent_working = self.is_agent_working(app);
+        let action_model = self.action_model.as_ref(app);
+
+        let mut group = Vec::new();
+        let mut position = None;
+        for message in &output.messages {
+            let member = match &message.message {
+                AIAgentOutputMessageType::Action(action) => match &action.action {
+                    AIAgentActionType::CallMCPTool { input, .. } => SubagentProgress::from_args(
+                        input,
+                    )
+                    .map(|progress| (action.id.clone(), progress)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match member {
+                Some((id, progress)) => {
+                    if id == self.action_id {
+                        position = Some(group.len());
+                    }
+                    let state = SubagentState::from_parts(
+                        &progress,
+                        action_model.get_action_status(&id).as_ref(),
+                        is_agent_working,
+                    );
+                    let usual_duration = progress
+                        .kind()
+                        .and_then(crate::ai::subagent_durations::estimate);
+                    group.push(GroupMember {
+                        progress,
+                        state,
+                        usual_duration,
+                    });
+                }
+                None if position.is_some() => break,
+                None => group.clear(),
+            }
+        }
+        position.map(|index| (group, index))
+    }
+
+    /// Keeps a running subagent's elapsed time ticking between its updates, and times a
+    /// finished one for estimating later runs of its kind.
+    pub(crate) fn follow_subagent(&mut self, ctx: &mut ViewContext<Self>) {
+        let Some(progress) = self.subagent_progress() else {
+            return;
+        };
+        if self.subagent_state(&progress, ctx) != SubagentState::Running {
+            if self.subagent_seen_running
+                && !self.subagent_duration_recorded
+                && let (Some(kind), Some(duration)) =
+                    (progress.kind(), progress.reported_duration())
+            {
+                self.subagent_duration_recorded = true;
+                crate::ai::subagent_durations::record(kind, duration);
+            }
+            return;
+        }
+        self.subagent_seen_running = true;
+        if self.subagent_clock_scheduled {
+            return;
+        }
+        self.subagent_clock_scheduled = true;
+        ctx.spawn(
+            async { warpui::r#async::Timer::after(std::time::Duration::from_secs(1)).await },
+            |view, _, ctx| {
+                view.subagent_clock_scheduled = false;
+                ctx.notify();
+                view.follow_subagent(ctx);
+            },
+        );
+    }
+
     /// Stores the originating MCP server id for this tool call, so the header
     /// can surface the server name across lifecycle states. Captured once when
     /// the action streams in; `None` for legacy/flat MCP calls with no server.
@@ -1597,6 +1716,41 @@ impl View for RequestedCommandView {
     }
 
     fn render(&self, app: &AppContext) -> Box<dyn Element> {
+        if let Some(progress) = self.subagent_progress() {
+            let (group, index) = self.subagent_group(app).unwrap_or_else(|| {
+                let state = self.subagent_state(&progress, app);
+                let usual_duration = progress
+                    .kind()
+                    .and_then(crate::ai::subagent_durations::estimate);
+                (
+                    vec![GroupMember {
+                        progress,
+                        state,
+                        usual_duration,
+                    }],
+                    0,
+                )
+            });
+            let is_last = index + 1 == group.len();
+            let segment = render_subagent_segment(
+                &group,
+                index,
+                self.block_model.conversation(app).map(|conversation| conversation.id()),
+                self.header_mouse_state.clone(),
+                app,
+            );
+            // The slices of one group's panel touch, so it reads as a single panel.
+            return Container::new(segment)
+                .with_margin_left(CONTENT_HORIZONTAL_PADDING + icon_size(app) + 16.)
+                .with_margin_right(CONTENT_HORIZONTAL_PADDING)
+                .with_margin_bottom(if is_last {
+                    CONTENT_ITEM_VERTICAL_MARGIN
+                } else {
+                    0.
+                })
+                .finish();
+        }
+
         let appearance = Appearance::as_ref(app);
         let theme = appearance.theme();
         let action_status = self

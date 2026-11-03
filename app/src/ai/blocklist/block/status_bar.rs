@@ -964,6 +964,7 @@ impl BlocklistAIStatusBar {
         let progress_text = progress.setup_status_text();
         Some(render_warping_indicator_base(
             WarpingIndicatorProps {
+                exchange_pick: 0,
                 icon: None,
                 warping_indicator_text: MaybeShimmeringText::Shimmering {
                     text: progress_text.into(),
@@ -1369,6 +1370,7 @@ impl View for BlocklistAIStatusBar {
                 {
                     render_warping_indicator_base(
                         WarpingIndicatorProps {
+                exchange_pick: 0,
                             icon: None,
                             warping_indicator_text: MaybeShimmeringText::Shimmering {
                                 text: "Setting up environment".into(),
@@ -1396,6 +1398,7 @@ impl View for BlocklistAIStatusBar {
                 {
                     render_warping_indicator_base(
                         WarpingIndicatorProps {
+                exchange_pick: 0,
                             icon: Some(icons::gray_clock_icon(appearance).finish()),
                             warping_indicator_text: MaybeShimmeringText::Static(
                                 WAITING_FOR_USER_INPUT_MESSAGE.into(),

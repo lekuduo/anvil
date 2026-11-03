@@ -93,6 +93,7 @@ mod tui_test_support;
 mod ui_components;
 mod undo_close;
 mod uri;
+mod user_avatar;
 mod user_config;
 pub mod util;
 mod view_components;

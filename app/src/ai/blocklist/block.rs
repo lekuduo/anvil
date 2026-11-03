@@ -239,7 +239,10 @@ fn rich_content_link_tooltip_position_id(view_id: &EntityId) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct UserAvatarInfo {
     display_name: String,
+    /// For the current user, their account photo; the picture they chose in Settings is
+    /// looked up at render time instead, since it can change while the block is shown.
     profile_image_path: Option<String>,
+    is_current_user: bool,
 }
 
 fn current_user_avatar_info(app: &AppContext) -> UserAvatarInfo {
@@ -249,6 +252,7 @@ fn current_user_avatar_info(app: &AppContext) -> UserAvatarInfo {
             .username_for_display()
             .unwrap_or_else(|| DEFAULT_USER_DISPLAY_NAME.to_owned()),
         profile_image_path: auth_state.user_photo_url(),
+        is_current_user: true,
     }
 }
 
@@ -266,16 +270,28 @@ fn display_name_for_user_profile(profile: &UserProfileWithUID) -> String {
         .unwrap_or_else(|| profile.firebase_uid.to_string())
 }
 
+/// The avatar for a conversation's creator, or `fallback` — the current user's — when there is
+/// no creator to show or the creator is the current user.
 fn user_avatar_info_for_conversation_creator(
     creator: Option<&UserProfileWithUID>,
     creator_uid: Option<&str>,
+    current_user_uid: Option<UserUid>,
     fallback: UserAvatarInfo,
     app: &AppContext,
 ) -> UserAvatarInfo {
+    let created_by_current_user = current_user_uid.is_some_and(|uid| {
+        creator.map(|creator| creator.firebase_uid) == Some(uid)
+            || creator_uid == Some(uid.as_str())
+    });
+    if created_by_current_user {
+        return fallback;
+    }
+
     if let Some(creator) = creator {
         return UserAvatarInfo {
             display_name: display_name_for_user_profile(creator),
             profile_image_path: non_empty_photo_url(&creator.photo_url),
+            is_current_user: false,
         };
     }
 
@@ -285,6 +301,7 @@ fn user_avatar_info_for_conversation_creator(
         return UserAvatarInfo {
             display_name: profile.displayable_identifier(),
             profile_image_path: non_empty_photo_url(&profile.photo_url),
+            is_current_user: false,
         };
     }
 
@@ -303,6 +320,7 @@ fn user_avatar_info_for_ai_block(
     user_avatar_info_for_conversation_creator(
         server_metadata.and_then(|metadata| metadata.creator.as_ref()),
         server_metadata.and_then(|metadata| metadata.metadata.creator_uid.as_deref()),
+        AuthStateProvider::as_ref(app).get().user_id(),
         fallback,
         app,
     )
@@ -926,6 +944,7 @@ pub struct AIBlock {
     terminal_model: Arc<FairMutex<TerminalModel>>,
     client_ids: ClientIdentifiers,
     profile_image_path: Option<String>,
+    avatar_is_current_user: bool,
     user_display_name: String,
 
     /// Only applies to text selections made at the `AIBlock` level. Child views of the `AIBlock`
@@ -1495,6 +1514,7 @@ impl AIBlock {
             terminal_model,
             client_ids,
             profile_image_path: user_avatar_info.profile_image_path,
+            avatar_is_current_user: user_avatar_info.is_current_user,
             user_display_name: user_avatar_info.display_name,
             controller,
             action_model,
@@ -1856,6 +1876,7 @@ impl AIBlock {
         self.is_passive = self.model.request_type(ctx).is_passive();
         let user_avatar_info = user_avatar_info_for_ai_block(self.model.as_ref(), ctx);
         self.profile_image_path = user_avatar_info.profile_image_path;
+        self.avatar_is_current_user = user_avatar_info.is_current_user;
         self.user_display_name = user_avatar_info.display_name;
         self.run_secret_redaction_on_user_query(new_conversation_id, ctx);
 
@@ -3670,6 +3691,7 @@ impl AIBlock {
                     view.update_mcp_tool_name(tool_name);
                     view.update_mcp_request(mcp_args);
                     view.update_mcp_server_id(server_id);
+                    view.follow_subagent(ctx);
                     ctx.notify();
                 });
             }
@@ -3693,6 +3715,7 @@ impl AIBlock {
                     view.update_mcp_tool_name(tool_name);
                     view.update_mcp_request(mcp_args);
                     view.update_mcp_server_id(server_id);
+                    view.follow_subagent(ctx);
                     view
                 });
                 let action_id_clone = action_id.clone();

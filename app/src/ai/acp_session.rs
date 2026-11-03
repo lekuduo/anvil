@@ -155,6 +155,13 @@ pub(crate) fn acp_launch_for(harness: Harness) -> Option<AcpLaunch> {
         env.push(("INITIAL_AGENT_MODE".to_owned(), "read-only".to_owned()));
     }
 
+    // Claude Code leaves its todo tools out of a session driven over the SDK, and they are
+    // what the adapter reports a plan from; without them the agent can only list its plan
+    // as prose.
+    if harness == Harness::Claude {
+        env.push(("CLAUDE_CODE_ENABLE_TODO_TOOLS".to_owned(), "1".to_owned()));
+    }
+
     // The bundled adapter comes first: fetching one on demand makes the
     // feature depend on the user's npm registry reaching the package, which
     // is a network away from working and fails with an error about a

@@ -24,6 +24,8 @@ use warpui::{
 };
 
 use crate::ai::agent::AgentReviewCommentBatch;
+use crate::ai::agent::conversation::AIConversationId;
+use crate::ai::blocklist::subagents_panel::SubagentsPanel;
 use crate::appearance::{Appearance, AppearanceEvent};
 use crate::code::buffer_location::LocalOrRemotePath;
 use crate::code_review::code_review_header::HEADER_BUTTON_PADDING;
@@ -436,6 +438,9 @@ pub struct RightPanelView {
     code_review_session_env: Option<CodeReviewSessionEnv>,
     is_agent_management_view_open: bool,
     panel_position: super::PanelPosition,
+    subagents_panel: ViewHandle<SubagentsPanel>,
+    /// Whether the panel shows a conversation's subagents rather than code review.
+    showing_subagents: bool,
 }
 
 impl RightPanelView {
@@ -509,6 +514,8 @@ impl RightPanelView {
                 .on_click(|ctx| ctx.dispatch_typed_action(RightPanelAction::OpenRepository))
         });
 
+        let subagents_panel = ctx.add_typed_action_view(SubagentsPanel::new);
+
         Self {
             resizable_state_handle,
             close_button_mouse_state: Default::default(),
@@ -523,6 +530,23 @@ impl RightPanelView {
             code_review_session_env: None,
             is_agent_management_view_open: false,
             panel_position: super::PanelPosition::Right,
+            subagents_panel,
+            showing_subagents: false,
+        }
+    }
+
+    /// Shows the subagents of `conversation_id` in place of code review.
+    pub fn show_subagents(&mut self, conversation_id: AIConversationId, ctx: &mut ViewContext<Self>) {
+        self.subagents_panel
+            .update(ctx, |panel, ctx| panel.show(conversation_id, ctx));
+        self.showing_subagents = true;
+        ctx.notify();
+    }
+
+    pub fn hide_subagents(&mut self, ctx: &mut ViewContext<Self>) {
+        if self.showing_subagents {
+            self.showing_subagents = false;
+            ctx.notify();
         }
     }
 
@@ -858,6 +882,13 @@ impl RightPanelView {
     fn render_panel_content(&self, app: &AppContext) -> Box<dyn Element> {
         let appearance = Appearance::as_ref(app);
         let close_button = self.close_button(appearance, app);
+
+        if self.showing_subagents {
+            return Flex::column()
+                .with_child(self.render_simple_header(close_button))
+                .with_child(Shrinkable::new(1.0, ChildView::new(&self.subagents_panel).finish()).finish())
+                .finish();
+        }
 
         let Some(state) = &self.code_review_state else {
             let simple_header = self.render_simple_header(close_button);

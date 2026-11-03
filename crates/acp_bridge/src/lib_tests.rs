@@ -954,3 +954,398 @@ fn goal_actions_are_taken_from_the_handshake() {
     );
     assert!(advertised_goal_actions(None).is_empty());
 }
+
+/// A session update as Claude Code sends it, from JSON shaped like its live traffic.
+fn update_from(json: serde_json::Value) -> SessionUpdate {
+    serde_json::from_value(json).expect("not a session update")
+}
+
+/// The arguments an update-arguments action sets.
+fn updated_args(action: &ClientAction) -> serde_json::Value {
+    let Some(client_action::Action::UpdateTaskMessage(update)) = &action.action else {
+        panic!("not an argument update: {action:?}");
+    };
+    let message = update.message.as_ref().expect("update carries no message");
+    let Some(MessageKind::ToolCall(call)) = &message.message else {
+        panic!("update is not for a tool call");
+    };
+    let Some(tool_call::Tool::CallMcpTool(tool)) = &call.tool else {
+        panic!("update is not for an MCP-style call");
+    };
+    struct_to_json(tool.args.as_ref().expect("update carries no arguments"))
+}
+
+fn struct_to_json(value: &prost_types::Struct) -> serde_json::Value {
+    serde_json::Value::Object(
+        value
+            .fields
+            .iter()
+            .map(|(key, value)| (key.clone(), prost_to_json(value)))
+            .collect(),
+    )
+}
+
+fn prost_to_json(value: &prost_types::Value) -> serde_json::Value {
+    use prost_types::value::Kind;
+    match &value.kind {
+        Some(Kind::StringValue(text)) => text.clone().into(),
+        Some(Kind::NumberValue(number)) => (*number).into(),
+        Some(Kind::BoolValue(flag)) => (*flag).into(),
+        Some(Kind::StructValue(fields)) => struct_to_json(fields),
+        Some(Kind::ListValue(list)) => list.values.iter().map(prost_to_json).collect(),
+        Some(Kind::NullValue(_)) | None => serde_json::Value::Null,
+    }
+}
+
+fn subagent_call() -> SessionUpdate {
+    update_from(serde_json::json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "toolu_parent",
+        "title": "Task",
+        "name": "Agent",
+        "kind": "think",
+        "status": "pending",
+        "rawInput": {},
+        "_meta": { "claudeCode": { "toolName": "Agent", "subagent": true } }
+    }))
+}
+
+fn subagent_bash_call() -> SessionUpdate {
+    update_from(serde_json::json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "toolu_child",
+        "title": "ls -la && date",
+        "name": "Bash",
+        "kind": "execute",
+        "status": "pending",
+        "rawInput": { "command": "ls -la && date" },
+        "_meta": { "claudeCode": { "toolName": "Bash", "parentToolUseId": "toolu_parent" } }
+    }))
+}
+
+#[test]
+fn a_subagents_tool_calls_show_in_its_card_not_the_conversation() {
+    let mut translator = translator();
+    let opened = translator.translate(&subagent_call());
+    assert_eq!(opened.len(), 1);
+    assert_eq!(action_kind(&opened[0]), "add");
+
+    let child = translator.translate(&subagent_bash_call());
+    assert_eq!(child.len(), 1, "a subagent's call redraws its card only");
+    let args = updated_args(&child[0]);
+    let steps = &args[SUBAGENT_PROGRESS_KEY]["steps"];
+    assert_eq!(steps[0]["tool"], "Bash");
+    assert_eq!(steps[0]["title"], "ls -la && date");
+    assert_eq!(steps[0]["status"], "pending");
+
+    let finished = translator.translate(&update_from(serde_json::json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "toolu_child",
+        "status": "completed",
+        "_meta": { "claudeCode": { "toolName": "Bash", "parentToolUseId": "toolu_parent" } }
+    })));
+    let args = updated_args(&finished[0]);
+    assert_eq!(args[SUBAGENT_PROGRESS_KEY]["steps"][0]["status"], "completed");
+}
+
+#[test]
+fn a_subagents_prose_becomes_its_activity_rather_than_conversation_text() {
+    let mut translator = translator();
+    translator.translate(&subagent_call());
+
+    let chunk = update_from(serde_json::json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": { "type": "text", "text": "The directory is empty.\n" },
+        "_meta": { "claudeCode": { "parentToolUseId": "toolu_parent" } }
+    }));
+    let actions = translator.translate(&chunk);
+    assert_eq!(actions.len(), 1);
+    let args = updated_args(&actions[0]);
+    assert_eq!(args[SUBAGENT_PROGRESS_KEY]["activity"], "The directory is empty.");
+
+    // The parent's own prose still opens a message of its own.
+    let own = translator.translate(&agent_chunk("done"));
+    assert_eq!(action_kind(&own[0]), "add");
+    assert_eq!(action_text(&own[0]), "done");
+}
+
+#[test]
+fn a_finished_subagents_card_keeps_its_input_and_summary() {
+    let mut translator = translator();
+    translator.translate(&subagent_call());
+    translator.translate(&update_from(serde_json::json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "toolu_parent",
+        "rawInput": { "description": "List probe dir", "subagent_type": "general-purpose" },
+        "_meta": { "claudeCode": { "toolName": "Agent", "subagent": true } }
+    })));
+
+    let done = translator.translate(&update_from(serde_json::json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "toolu_parent",
+        "status": "completed",
+        "_meta": { "claudeCode": {
+            "toolName": "Agent",
+            "toolResponse": {
+                "agentType": "general-purpose",
+                "totalDurationMs": 5700,
+                "totalTokens": 16976,
+                "totalToolUseCount": 1,
+                "prompt": "not kept"
+            }
+        } }
+    })));
+    let args = updated_args(&done[0]);
+    assert_eq!(args["description"], "List probe dir");
+    let summary = &args[SUBAGENT_PROGRESS_KEY]["summary"];
+    assert_eq!(summary["totalDurationMs"], 5700.0);
+    assert_eq!(summary["totalToolUseCount"], 1.0);
+    assert!(summary.get("prompt").is_none());
+    assert!(done.len() == 2, "the result is still recorded");
+}
+
+#[test]
+fn a_nested_subagents_calls_belong_to_the_outermost_card() {
+    let mut translator = translator();
+    translator.translate(&subagent_call());
+    translator.translate(&update_from(serde_json::json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "toolu_nested",
+        "title": "Task",
+        "name": "Agent",
+        "kind": "think",
+        "status": "pending",
+        "_meta": { "claudeCode": { "toolName": "Agent", "subagent": true, "parentToolUseId": "toolu_parent" } }
+    })));
+    let grandchild = translator.translate(&update_from(serde_json::json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "toolu_grandchild",
+        "title": "Read file",
+        "name": "Read",
+        "kind": "read",
+        "status": "pending",
+        "_meta": { "claudeCode": { "toolName": "Read", "parentToolUseId": "toolu_nested" } }
+    })));
+    let args = updated_args(&grandchild[0]);
+    let steps = args[SUBAGENT_PROGRESS_KEY]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[1]["tool"], "Read");
+}
+
+fn plan(entries: &[(&str, &str)]) -> SessionUpdate {
+    update_from(serde_json::json!({
+        "sessionUpdate": "plan",
+        "entries": entries
+            .iter()
+            .map(|(content, status)| serde_json::json!({
+                "content": content,
+                "priority": "medium",
+                "status": status
+            }))
+            .collect::<Vec<_>>()
+    }))
+}
+
+/// The todo operations actions carry, by name, with the titles or ids each names. A list
+/// rewritten in place reads as "rewrite".
+fn todo_operations(actions: &[ClientAction]) -> Vec<(&'static str, Vec<String>)> {
+    use warp_multi_agent_api::message::update_todos::Operation;
+    actions
+        .iter()
+        .filter_map(|action| match &action.action {
+            Some(client_action::Action::AddMessagesToTask(add)) => {
+                add.messages.first().map(|message| (false, message.clone()))
+            }
+            Some(client_action::Action::UpdateTaskMessage(update)) => {
+                update.message.clone().map(|message| (true, message))
+            }
+            _ => None,
+        })
+        .filter_map(|(is_rewrite, message)| match message.message {
+            Some(MessageKind::UpdateTodos(update)) => update.operation.map(|op| (is_rewrite, op)),
+            _ => None,
+        })
+        .map(|(is_rewrite, operation)| match operation {
+            Operation::CreateTodoList(create) => (
+                if is_rewrite { "rewrite" } else { "create" },
+                create.initial_todos.into_iter().map(|t| t.title).collect(),
+            ),
+            Operation::UpdatePendingTodos(update) => (
+                "pending",
+                update.updated_pending_todos.into_iter().map(|t| t.title).collect(),
+            ),
+            Operation::MarkTodosCompleted(mark) => ("completed", mark.todo_ids),
+        })
+        .collect()
+}
+
+#[test]
+fn a_plan_becomes_a_todo_list_with_the_current_entry_first() {
+    let mut translator = translator();
+    let actions = translator.translate(&plan(&[
+        ("Read the code", "completed"),
+        ("Write the fix", "pending"),
+        ("Run the tests", "in_progress"),
+    ]));
+    let operations = todo_operations(&actions);
+    assert_eq!(
+        operations,
+        vec![
+            (
+                "create",
+                vec![
+                    "Read the code".to_owned(),
+                    "Run the tests".to_owned(),
+                    "Write the fix".to_owned()
+                ]
+            ),
+            ("completed", vec![todo_id("Read the code")]),
+        ]
+    );
+}
+
+#[test]
+fn starting_on_an_entry_does_not_draw_the_list_again() {
+    let mut translator = translator();
+    translator.translate(&plan(&[("A", "pending"), ("B", "pending")]));
+    let actions = translator.translate(&plan(&[("A", "in_progress"), ("B", "pending")]));
+    assert!(todo_operations(&actions).is_empty());
+}
+
+#[test]
+fn a_later_plan_marks_only_what_is_newly_done() {
+    let mut translator = translator();
+    translator.translate(&plan(&[("A", "completed"), ("B", "in_progress")]));
+    let operations = todo_operations(&translator.translate(&plan(&[
+        ("A", "completed"),
+        ("B", "completed"),
+    ])));
+    assert_eq!(operations, vec![("completed", vec![todo_id("B")])]);
+}
+
+#[test]
+fn entries_added_one_at_a_time_rewrite_one_list() {
+    let mut translator = translator();
+    translator.translate(&plan(&[("A", "pending")]));
+    let operations = todo_operations(&translator.translate(&plan(&[
+        ("A", "pending"),
+        ("B", "pending"),
+    ])));
+    assert_eq!(
+        operations,
+        vec![("rewrite", vec!["A".to_owned(), "B".to_owned()])]
+    );
+}
+
+#[test]
+fn a_background_subagent_finishes_when_the_agent_is_woken_after_its_last_word() {
+    let mut translator = translator();
+    translator.translate(&subagent_call());
+    translator.translate(&update_from(serde_json::json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "toolu_other",
+        "title": "Task",
+        "name": "Agent",
+        "kind": "think",
+        "status": "pending",
+        "_meta": { "claudeCode": { "toolName": "Agent", "subagent": true } }
+    })));
+    translator.translate(&subagent_bash_call());
+    translator.translate(&update_from(serde_json::json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "toolu_child",
+        "status": "completed",
+        "_meta": { "claudeCode": { "toolName": "Bash", "parentToolUseId": "toolu_parent" } }
+    })));
+    translator.translate(&update_from(serde_json::json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": { "type": "text", "text": "Monday" },
+        "_meta": { "claudeCode": { "parentToolUseId": "toolu_parent" } }
+    })));
+
+    let woken = translator.translate(&update_from(serde_json::json!({
+        "sessionUpdate": "usage_update",
+        "used": 1,
+        "size": 10,
+        "_meta": { "_claude/origin": { "kind": "task-notification" } }
+    })));
+    assert_eq!(woken.len(), 1, "only the subagent that had its last word finishes");
+    assert!(updated_args(&woken[0])[SUBAGENT_PROGRESS_KEY]["finished_at_ms"].is_number());
+
+    let ordinary = translator.translate(&update_from(serde_json::json!({
+        "sessionUpdate": "usage_update",
+        "used": 1,
+        "size": 10
+    })));
+    assert!(ordinary.is_empty());
+}
+
+fn codex_subagent_event(call_id: &str, thread: &str, activity: &str) -> SessionUpdate {
+    update_from(serde_json::json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": call_id,
+        "title": format!("{activity} subagent quick"),
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": { "agentThreadId": thread, "agentPath": "/root/quick", "activityKind": activity },
+        "_meta": { "codex": { "subagent": { "threadId": thread, "path": "/root/quick", "activity": activity } } }
+    }))
+}
+
+#[test]
+fn a_codex_subagent_is_one_row_from_start_to_end() {
+    let mut translator = translator();
+    let started = translator.translate(&codex_subagent_event("call_1", "thread-1", "started"));
+    assert_eq!(action_kind(&started[0]), "add");
+
+    let completed =
+        translator.translate(&codex_subagent_event("subagent-completed-1", "thread-1", "completed"));
+    assert_eq!(completed.len(), 1, "the end updates the row rather than adding one");
+    let args = updated_args(&completed[0]);
+    assert_eq!(args["description"], "quick");
+    assert_eq!(args["subagent_type"], "Codex");
+    assert_eq!(args[SUBAGENT_PROGRESS_KEY]["codex_thread"], "thread-1");
+    assert!(args[SUBAGENT_PROGRESS_KEY]["finished_at_ms"].is_number());
+}
+
+#[test]
+fn codex_waiting_on_its_subagents_draws_nothing() {
+    let mut translator = translator();
+    let wait = update_from(serde_json::json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_wait",
+        "title": "wait",
+        "kind": "other",
+        "status": "in_progress",
+        "rawInput": { "status": "inProgress" },
+        "_meta": { "codex": { "collaboration": { "tool": "wait" } } }
+    }));
+    assert!(translator.translate(&wait).is_empty());
+}
+
+#[test]
+fn a_codex_subagent_first_heard_from_mid_run_still_gets_a_row() {
+    let mut translator = translator();
+    let interacted =
+        translator.translate(&codex_subagent_event("call_2", "thread-1", "interacted"));
+    assert_eq!(action_kind(&interacted[0]), "add");
+    let completed =
+        translator.translate(&codex_subagent_event("subagent-completed-2", "thread-1", "completed"));
+    assert_eq!(completed.len(), 1, "the end updates the row it was given");
+    assert!(updated_args(&completed[0])[SUBAGENT_PROGRESS_KEY]["finished_at_ms"].is_number());
+
+    // Handed more work, the same subagent is at work again in the same row.
+    let again = translator.translate(&codex_subagent_event("call_3", "thread-1", "interacted"));
+    assert_eq!(again.len(), 1);
+    assert!(updated_args(&again[0])[SUBAGENT_PROGRESS_KEY]["finished_at_ms"].is_null());
+}
+
+#[test]
+fn a_codex_subagent_handed_work_in_a_later_turn_gets_a_row_there() {
+    let mut translator = translator();
+    translator.translate(&codex_subagent_event("call_1", "thread-1", "started"));
+    translator.translate(&codex_subagent_event("subagent-completed-1", "thread-1", "completed"));
+    translator.end_turn();
+    let again = translator.translate(&codex_subagent_event("call_2", "thread-1", "interacted"));
+    assert_eq!(action_kind(&again[0]), "add");
+}

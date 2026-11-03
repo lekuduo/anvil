@@ -10,14 +10,6 @@ use warpui::ui_components::components::{UiComponent, UiComponentStyles};
 
 use super::red_notification_dot::RedNotificationDot;
 
-/// The picture shown for the user when they have no account photo: `avatar.png` in this
-/// build's data directory. A local build has no account to carry one, so this is where a
-/// picture of their own is put.
-pub fn local_avatar_path() -> Option<String> {
-    let path = warp_core::paths::data_dir().join("avatar.png");
-    path.is_file().then(|| path.to_string_lossy().into_owned())
-}
-
 pub enum AvatarContent {
     /// Rendered as capital initial of the given display name.
     DisplayName(String),
@@ -59,7 +51,7 @@ impl UiComponent for Avatar {
         let styles = self.styles;
         let inner_element = match self.content {
             AvatarContent::Image { url, display_name } => {
-                let source = if url.starts_with('/') {
+                let source = if std::path::Path::new(&url).is_absolute() {
                     AssetSource::LocalFile {
                         content_version: LocalFileContentVersion::for_path(&url),
                         path: url,

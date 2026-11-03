@@ -9899,6 +9899,7 @@ impl Workspace {
 
         self.right_panel_view.update(ctx, |view, ctx| {
             view.set_maximized(new_is_maximized, ctx);
+            view.hide_subagents(ctx);
             if should_close {
                 view.close_code_review(ctx);
             }
@@ -22092,17 +22093,14 @@ impl Workspace {
             .username_for_display()
             .unwrap_or(DEFAULT_USER_DISPLAY_NAME.to_owned());
 
-        let avatar_content = if self.auth_state.is_anonymous_or_logged_out() {
-            AvatarContent::Icon(icons::Icon::Gear)
-        } else {
-            self.auth_state
-                .user_photo_url()
-                .or_else(crate::ui_components::avatar::local_avatar_path)
-                .map(|url| AvatarContent::Image {
-                    url,
-                    display_name: display_name.clone(),
-                })
-                .unwrap_or(AvatarContent::DisplayName(display_name.clone()))
+        let account_photo = self.auth_state.user_photo_url().filter(|_| !is_anonymous);
+        let avatar_content = match crate::user_avatar::current_user_image(account_photo) {
+            Some(url) => AvatarContent::Image {
+                url,
+                display_name: display_name.clone(),
+            },
+            None if is_anonymous => AvatarContent::Icon(icons::Icon::Gear),
+            None => AvatarContent::DisplayName(display_name.clone()),
         };
 
         let mut avatar = Avatar::new(
@@ -25114,6 +25112,26 @@ impl TypedActionView for Workspace {
             ToggleRightPanel => {
                 let pane_group_handle = self.active_tab_pane_group().clone();
                 self.toggle_right_panel(&pane_group_handle, ctx);
+            }
+            ShowSubagents(conversation_id) => {
+                let pane_group_handle = self.active_tab_pane_group().clone();
+                if !pane_group_handle.as_ref(ctx).right_panel_open {
+                    self.update_right_panel_open_state(
+                        RightPanelUpdateParams {
+                            pane_group: &pane_group_handle,
+                            target_open_state: true,
+                            entrypoint: None,
+                            cli_agent: None,
+                            review_pane_context: None,
+                        },
+                        ctx,
+                    );
+                }
+                let conversation_id = *conversation_id;
+                self.right_panel_view.update(ctx, |view, ctx| {
+                    view.show_subagents(conversation_id, ctx);
+                });
+                ctx.notify();
             }
             #[cfg(feature = "local_fs")]
             OpenCodeReviewPanel(locator) => {

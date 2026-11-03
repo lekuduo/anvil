@@ -59,6 +59,8 @@ pub(crate) mod restored_conversations;
 pub(crate) mod runner_display;
 pub(crate) mod skills;
 pub(crate) mod stored_screenshots;
+pub(crate) mod subagent_durations;
+pub(crate) mod subagent_transcripts;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) mod tui_api_keys;
 pub(crate) mod voice;

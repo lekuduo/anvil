@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use ::settings::{Setting, ToggleableSetting};
@@ -11,7 +12,7 @@ use warp_core::ui::icons::Icon;
 use warp_errors::{report_error, report_if_error};
 #[cfg(not(target_family = "wasm"))]
 use warp_server_client::iap::{IapCredentialsState, IapManager, IapManagerEvent};
-use warpui::assets::asset_cache::AssetSource;
+use warpui::assets::asset_cache::{AssetSource, LocalFileContentVersion};
 use warpui::elements::{
     Align, Border, CacheOption, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment,
     Element, Empty, Flex, Image, MainAxisAlignment, MainAxisSize, MouseStateHandle, ParentElement,
@@ -19,7 +20,7 @@ use warpui::elements::{
 };
 use warpui::fonts::Weight;
 use warpui::keymap::ContextPredicate;
-use warpui::platform::Cursor;
+use warpui::platform::{Cursor, FilePickerConfiguration, FileType};
 use warpui::ui_components::button::{ButtonVariant, TextAndIcon, TextAndIconAlignment};
 use warpui::ui_components::components::{Coords, UiComponent, UiComponentStyles};
 use warpui::ui_components::switch::SwitchStateHandle;
@@ -44,13 +45,16 @@ use crate::auth::{AuthStateProvider, UserUid};
 use crate::autoupdate::{self, AutoupdateStage, AutoupdateState};
 use crate::server::ids::ServerId;
 use crate::settings::cloud_preferences::CloudPreferencesSettings;
+use crate::ui_components::avatar::{Avatar, AvatarContent};
 use crate::workspace::WorkspaceAction;
+use crate::workspace::view::DEFAULT_USER_DISPLAY_NAME;
 use crate::workspaces::update_manager::TeamUpdateManager;
 use crate::workspaces::user_workspaces::UserWorkspaces;
 use crate::workspaces::workspace::CustomerType;
 use crate::{TelemetryEvent, send_telemetry_from_ctx};
 
 const PHOTO_SIZE: f32 = 40.;
+const AVATAR_PREVIEW_SIZE: f32 = 32.;
 const REFERRAL_CTA: &str = "Earn rewards by sharing Warp with friends & colleagues";
 const REGULAR_TEXT_FONT_SIZE: f32 = 12.;
 const VERTICAL_MARGIN: f32 = 24.;
@@ -129,6 +133,8 @@ pub enum MainPageAction {
     OpenUrl(String),
     #[cfg(not(target_family = "wasm"))]
     RefreshIapCredentials,
+    ChooseAvatar,
+    ResetAvatar,
 }
 
 impl MainPageAction {
@@ -165,6 +171,10 @@ pub struct MainSettingsPageView {
     self_handle: WeakViewHandle<Self>,
     page: PageType<Self>,
     auth_state: Arc<AuthState>,
+    /// Whether a newly chosen avatar is still being processed.
+    is_saving_avatar: bool,
+    /// Why the last avatar change failed, shown until the next attempt.
+    avatar_error: Option<String>,
 }
 
 impl Entity for MainSettingsPageView {
@@ -244,6 +254,18 @@ impl TypedActionView for MainSettingsPageView {
                 IapManager::handle(ctx).update(ctx, |manager, ctx| manager.start_refresh(ctx));
                 ctx.notify();
             }
+            MainPageAction::ChooseAvatar => {
+                if !self.is_saving_avatar {
+                    self.choose_avatar(ctx);
+                }
+            }
+            MainPageAction::ResetAvatar => {
+                self.avatar_error = crate::user_avatar::clear_custom_image()
+                    .inspect_err(|error| log::warn!("could not clear the avatar: {error:#}"))
+                    .err()
+                    .map(|error| error.to_string());
+                ctx.invalidate_all_views();
+            }
         }
     }
 }
@@ -280,6 +302,7 @@ impl MainSettingsPageView {
         let mut widgets: Vec<Box<dyn SettingsWidget<View = Self>>> = vec![
             Box::new(AccountWidget::default()),
             Box::new(DividerWidget {}),
+            Box::new(AvatarWidget::default()),
         ];
 
         widgets.push(Box::new(SettingsSyncWidget::default()));
@@ -309,7 +332,46 @@ impl MainSettingsPageView {
             self_handle: ctx.handle(),
             page,
             auth_state,
+            is_saving_avatar: false,
+            avatar_error: None,
         }
+    }
+
+    fn choose_avatar(&mut self, ctx: &mut ViewContext<Self>) {
+        let self_handle = self.self_handle.clone();
+        ctx.open_file_picker(
+            move |result, ctx| {
+                let chosen = match result {
+                    Ok(paths) => paths.into_iter().next(),
+                    Err(error) => {
+                        log::warn!("could not open the avatar picker: {error}");
+                        None
+                    }
+                };
+                let (Some(path), Some(view)) = (chosen, self_handle.upgrade(ctx)) else {
+                    return;
+                };
+                view.update(ctx, |view, ctx| view.save_avatar(path.into(), ctx));
+            },
+            FilePickerConfiguration::new().set_allowed_file_types(vec![FileType::Image]),
+        );
+    }
+
+    fn save_avatar(&mut self, source: PathBuf, ctx: &mut ViewContext<Self>) {
+        self.is_saving_avatar = true;
+        self.avatar_error = None;
+        ctx.notify();
+        ctx.spawn(
+            async move { crate::user_avatar::set_custom_image(&source) },
+            |view, result, ctx| {
+                view.is_saving_avatar = false;
+                view.avatar_error = result
+                    .inspect_err(|error| log::warn!("could not set the avatar: {error:#}"))
+                    .err()
+                    .map(|error| error.to_string());
+                ctx.invalidate_all_views();
+            },
+        );
     }
 
     fn handle_autoupdate_state_change(
@@ -645,9 +707,22 @@ impl SettingsWidget for AccountWidget {
         let account_info = if view.auth_state.is_anonymous_or_logged_out() {
             self.render_anonymous_account_info(view.auth_state.as_ref(), appearance)
         } else {
-            let profile_image_source = view.auth_state.user_photo_url().map(|url| {
-                asset_cache::url_source_with_persistence(url, &warp_core::paths::cache_dir())
-            });
+            let profile_image_source =
+                crate::user_avatar::current_user_image(view.auth_state.user_photo_url()).map(
+                    |image| {
+                        if Path::new(&image).is_absolute() {
+                            AssetSource::LocalFile {
+                                content_version: LocalFileContentVersion::for_path(&image),
+                                path: image,
+                            }
+                        } else {
+                            asset_cache::url_source_with_persistence(
+                                image,
+                                &warp_core::paths::cache_dir(),
+                            )
+                        }
+                    },
+                );
             self.render_account_info(
                 view,
                 profile_image_source.as_ref(),
@@ -685,6 +760,159 @@ impl SettingsWidget for DividerWidget {
         )
         .with_margin_top(VERTICAL_MARGIN)
         .finish()
+    }
+}
+
+/// The picture shown for the user in the title bar and their conversations.
+#[derive(Default)]
+struct AvatarWidget {
+    choose_button: MouseStateHandle,
+    reset_button: MouseStateHandle,
+}
+
+impl AvatarWidget {
+    fn render_button(
+        &self,
+        label: &str,
+        mouse_state: &MouseStateHandle,
+        action: MainPageAction,
+        appearance: &Appearance,
+    ) -> Box<dyn Element> {
+        appearance
+            .ui_builder()
+            .button(ButtonVariant::Secondary, mouse_state.clone())
+            .with_text_label(label.to_owned())
+            .with_style(UiComponentStyles {
+                font_size: Some(REGULAR_TEXT_FONT_SIZE),
+                padding: Some(Coords::uniform(6.).left(16.).right(16.)),
+                ..Default::default()
+            })
+            .build()
+            .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
+            .finish()
+    }
+}
+
+impl SettingsWidget for AvatarWidget {
+    type View = MainSettingsPageView;
+
+    fn search_terms(&self) -> &str {
+        "avatar profile picture photo 头像"
+    }
+
+    fn render(
+        &self,
+        view: &Self::View,
+        appearance: &Appearance,
+        _app: &AppContext,
+    ) -> Box<dyn Element> {
+        let theme = appearance.theme();
+        let display_name = view
+            .auth_state
+            .username_for_display()
+            .unwrap_or_else(|| DEFAULT_USER_DISPLAY_NAME.to_owned());
+        let preview = Avatar::new(
+            match crate::user_avatar::current_user_image(view.auth_state.user_photo_url()) {
+                Some(url) => AvatarContent::Image { url, display_name },
+                None => AvatarContent::DisplayName(display_name),
+            },
+            UiComponentStyles {
+                width: Some(AVATAR_PREVIEW_SIZE),
+                height: Some(AVATAR_PREVIEW_SIZE),
+                border_radius: Some(CornerRadius::with_all(Radius::Percentage(50.))),
+                font_family_id: Some(appearance.ui_font_family()),
+                font_weight: Some(Weight::Bold),
+                font_size: Some(14.),
+                background: Some(theme.accent().into()),
+                font_color: Some(ColorU::black()),
+                ..Default::default()
+            },
+        )
+        .build()
+        .finish();
+
+        let label = Flex::column()
+            .with_cross_axis_alignment(CrossAxisAlignment::Start)
+            .with_child(
+                Text::new_inline("头像", appearance.ui_font_family(), REGULAR_TEXT_FONT_SIZE)
+                    .with_color(theme.active_ui_text_color().into())
+                    .finish(),
+            )
+            .with_child(
+                Container::new(
+                    appearance
+                        .ui_builder()
+                        .paragraph("选择一张 PNG 或 JPG 图片，会裁成正方形，显示在标题栏和对话里。")
+                        .with_style(UiComponentStyles {
+                            font_color: Some(theme.active_ui_text_color().with_opacity(60).into()),
+                            font_size: Some(REGULAR_TEXT_FONT_SIZE),
+                            ..Default::default()
+                        })
+                        .build()
+                        .finish(),
+                )
+                .with_margin_top(4.)
+                .finish(),
+            )
+            .finish();
+
+        let mut controls = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_child(Container::new(preview).with_margin_right(12.).finish())
+            .with_child(self.render_button(
+                if view.is_saving_avatar {
+                    "处理中…"
+                } else {
+                    "更换头像"
+                },
+                &self.choose_button,
+                MainPageAction::ChooseAvatar,
+                appearance,
+            ));
+        if crate::user_avatar::custom_image().is_some() {
+            controls.add_child(
+                Container::new(self.render_button(
+                    "恢复默认",
+                    &self.reset_button,
+                    MainPageAction::ResetAvatar,
+                    appearance,
+                ))
+                .with_margin_left(8.)
+                .finish(),
+            );
+        }
+
+        let mut column = Flex::column()
+            .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+            .with_child(
+                Flex::row()
+                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                    .with_child(Shrinkable::new(1.0, Align::new(label).left().finish()).finish())
+                    .with_child(controls.finish())
+                    .finish(),
+            );
+        if let Some(error) = &view.avatar_error {
+            column.add_child(
+                Container::new(
+                    appearance
+                        .ui_builder()
+                        .paragraph(error.clone())
+                        .with_style(UiComponentStyles {
+                            font_color: Some(theme.terminal_colors().bright.red.into()),
+                            font_size: Some(REGULAR_TEXT_FONT_SIZE),
+                            ..Default::default()
+                        })
+                        .build()
+                        .finish(),
+                )
+                .with_margin_top(8.)
+                .finish(),
+            );
+        }
+
+        Container::new(column.finish())
+            .with_margin_top(VERTICAL_MARGIN)
+            .finish()
     }
 }
 

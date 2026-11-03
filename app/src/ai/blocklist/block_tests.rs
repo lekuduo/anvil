@@ -343,12 +343,14 @@ fn user_avatar_info_prefers_conversation_creator_profile() {
         let fallback = UserAvatarInfo {
             display_name: "Current User".to_string(),
             profile_image_path: Some("https://example.com/current.png".to_string()),
+            is_current_user: true,
         };
 
         app.read(|ctx| {
             let avatar_info = user_avatar_info_for_conversation_creator(
                 Some(&creator),
                 Some("fallback-uid"),
+                Some(UserUid::new("current-uid")),
                 fallback,
                 ctx,
             );
@@ -358,6 +360,44 @@ fn user_avatar_info_prefers_conversation_creator_profile() {
                 avatar_info.profile_image_path.as_deref(),
                 Some("https://example.com/creator.png")
             );
+            assert!(!avatar_info.is_current_user);
+        });
+    });
+}
+
+#[test]
+fn user_avatar_info_for_own_conversation_is_the_current_users() {
+    App::test((), |app| async move {
+        let creator = UserProfileWithUID {
+            firebase_uid: UserUid::new("current-uid"),
+            display_name: Some("Server Profile Name".to_string()),
+            email: "me@example.com".to_string(),
+            photo_url: "https://example.com/server-profile.png".to_string(),
+        };
+        let fallback = UserAvatarInfo {
+            display_name: "Current User".to_string(),
+            profile_image_path: Some("https://example.com/current.png".to_string()),
+            is_current_user: true,
+        };
+
+        app.read(|ctx| {
+            let by_profile = user_avatar_info_for_conversation_creator(
+                Some(&creator),
+                None,
+                Some(UserUid::new("current-uid")),
+                fallback.clone(),
+                ctx,
+            );
+            assert_eq!(by_profile, fallback);
+
+            let by_uid = user_avatar_info_for_conversation_creator(
+                None,
+                Some("current-uid"),
+                Some(UserUid::new("current-uid")),
+                fallback.clone(),
+                ctx,
+            );
+            assert_eq!(by_uid, fallback);
         });
     });
 }
@@ -376,11 +416,17 @@ fn user_avatar_info_uses_cached_profile_for_creator_uid() {
         let fallback = UserAvatarInfo {
             display_name: "Current User".to_string(),
             profile_image_path: Some("https://example.com/current.png".to_string()),
+            is_current_user: true,
         };
 
         app.read(|ctx| {
-            let avatar_info =
-                user_avatar_info_for_conversation_creator(None, Some("creator-uid"), fallback, ctx);
+            let avatar_info = user_avatar_info_for_conversation_creator(
+                None,
+                Some("creator-uid"),
+                None,
+                fallback,
+                ctx,
+            );
 
             assert_eq!(avatar_info.display_name, "Cached Creator");
             assert_eq!(

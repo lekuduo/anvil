@@ -986,11 +986,14 @@ impl View for AIBlock {
                 })
                 // Fallback to the current user's info if this is not a shared session
                 // or the participant is not found.
-                .unwrap_or((
-                    self.user_display_name.clone(),
-                    self.profile_image_path.clone(),
-                    None,
-                ));
+                .unwrap_or_else(|| {
+                    let profile_image_path = if self.avatar_is_current_user {
+                        crate::user_avatar::current_user_image(self.profile_image_path.clone())
+                    } else {
+                        self.profile_image_path.clone()
+                    };
+                    (self.user_display_name.clone(), profile_image_path, None)
+                });
             if let Some(rendered_query) = query::maybe_render(
                 query::Props {
                     user_display_name: &avatar_display_name,

@@ -17,6 +17,16 @@ pub fn shimmering_warp_loading_text(
     shimmer_handle: ShimmeringTextStateHandle,
     app: &AppContext,
 ) -> Box<dyn Element> {
+    shimmering_loading_text(&format!("{} {}", WARP_GLYPH, text.into()), font_size, shimmer_handle, app)
+}
+
+/// Creates a shimmering text element without the Warp glyph.
+pub fn shimmering_loading_text(
+    text: impl Into<String>,
+    font_size: f32,
+    shimmer_handle: ShimmeringTextStateHandle,
+    app: &AppContext,
+) -> Box<dyn Element> {
     let appearance = Appearance::as_ref(app);
     let theme = appearance.theme();
 
@@ -27,9 +37,9 @@ pub fn shimmering_warp_loading_text(
     // Hardcoded shimmer config for consistent animation
     let config = ShimmerConfig::default();
 
-    // Create a single shimmering element with glyph and text
+    // Create a single shimmering element with the text
     ShimmeringTextElement::new(
-        format!("{} {}", WARP_GLYPH, text.into()),
+        text.into(),
         appearance.ui_font_family(),
         font_size,
         base_color,

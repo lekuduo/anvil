@@ -18,10 +18,10 @@
 //! extended with [`AppendToMessageContent`]. A [`Translator`] remembers which
 //! ACP messages it has already opened so it can pick the right action.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use agent_client_protocol::schema::v1::{
-    ContentBlock, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
+    ContentBlock, PermissionOptionKind, Plan, PlanEntryStatus, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionUpdate, ToolCall, ToolCallContent,
     ToolCallStatus, ToolCallUpdate,
 };
@@ -47,6 +47,9 @@ mod tests;
 pub mod session;
 
 mod describe;
+mod subagent;
+pub use subagent::PROGRESS_KEY as SUBAGENT_PROGRESS_KEY;
+use subagent::Subagents;
 pub use describe::describe_action;
 
 /// Rewrites which task an action applies to.
@@ -297,6 +300,13 @@ pub struct Translator {
     /// they were presented. Warp reports a choice by position, so the ids have
     /// to be kept to turn that position back into something ACP understands.
     permission_options: HashMap<String, Vec<String>>,
+    subagents: Subagents,
+    /// The message showing the agent's plan as a todo list, once there is one.
+    todo_message_id: Option<String>,
+    /// Plan entries already shown as done, by todo id.
+    completed_todos: HashSet<String>,
+    /// The entries last shown as still to do, by todo id.
+    pending_todos: HashSet<String>,
     /// Generates Warp message ids. Held as a field so tests can make the
     /// output deterministic.
     next_id: Box<dyn FnMut() -> String + Send>,
@@ -330,6 +340,10 @@ impl Translator {
             open_messages: HashMap::new(),
             tool_messages: HashMap::new(),
             permission_options: HashMap::new(),
+            subagents: Subagents::default(),
+            todo_message_id: None,
+            completed_todos: HashSet::new(),
+            pending_todos: HashSet::new(),
             next_id,
         }
     }
@@ -342,13 +356,81 @@ impl Translator {
     pub fn translate(&mut self, update: &SessionUpdate) -> Vec<ClientAction> {
         match update {
             SessionUpdate::AgentMessageChunk(chunk) => {
-                self.stream_text(Stream::AgentMessage, &chunk.content)
+                match self.subagents.owner_of_meta(chunk.meta.as_ref()) {
+                    Some(owner) => self.subagent_text(&owner, &chunk.content),
+                    None => self.stream_text(Stream::AgentMessage, &chunk.content),
+                }
             }
             SessionUpdate::AgentThoughtChunk(chunk) => {
-                self.stream_text(Stream::AgentThought, &chunk.content)
+                // A subagent's reasoning is too fine-grained for a progress card.
+                match self.subagents.owner_of_meta(chunk.meta.as_ref()) {
+                    Some(_) => Vec::new(),
+                    None => self.stream_text(Stream::AgentThought, &chunk.content),
+                }
             }
-            SessionUpdate::ToolCall(call) => self.open_tool_call(call),
-            SessionUpdate::ToolCallUpdate(update) => self.update_tool_call(update),
+            SessionUpdate::ToolCall(call) => {
+                if let Some(owner) = self.subagents.owner_of_meta(call.meta.as_ref()) {
+                    self.subagents.record_call(&owner, call);
+                    return self.redraw_subagent(&owner);
+                }
+                if Subagents::is_codex_wait(call) {
+                    return Vec::new();
+                }
+                // Codex announces each subagent's start and end as calls of their own; the
+                // start is shown as the subagent's row and the end only updates it.
+                if let Some((thread, name, activity)) = Subagents::codex_activity(call) {
+                    // Codex reuses a subagent's thread for later work, so a subagent can be
+                    // heard from first through an interaction or an end — in a later turn,
+                    // whose rows are new, or after Anvil restarted. It then gets its row in
+                    // this turn from that event.
+                    let is_known = self
+                        .subagents
+                        .codex_row(&thread)
+                        .is_some_and(|id| self.tool_messages.contains_key(&id));
+                    match activity.as_str() {
+                        "started" => self.subagents.start_codex(call, &thread, &name),
+                        // An interaction is Codex handing the subagent its next instruction:
+                        // it is at work again, not finished.
+                        "interacted" if is_known => {
+                            let id = self.subagents.resume_codex(&thread);
+                            return id.map(|id| self.redraw_subagent(&id)).unwrap_or_default();
+                        }
+                        "interacted" => self.subagents.start_codex(call, &thread, &name),
+                        _ if is_known => {
+                            let id = self.subagents.finish_codex(&thread);
+                            return id.map(|id| self.redraw_subagent(&id)).unwrap_or_default();
+                        }
+                        _ => {
+                            self.subagents.start_codex(call, &thread, &name);
+                            self.subagents.finish_codex(&thread);
+                        }
+                    }
+                }
+                if Subagents::is_subagent_call(call) {
+                    self.subagents.start(call);
+                }
+                self.open_tool_call(call)
+            }
+            SessionUpdate::ToolCallUpdate(update) => {
+                let id = update.tool_call_id.to_string();
+                if !self.subagents.is_shown(&id)
+                    && let Some(owner) = self.subagents.owner_of(&id)
+                {
+                    return match self.subagents.record_update(&owner, update) {
+                        true => self.redraw_subagent(&owner),
+                        false => Vec::new(),
+                    };
+                }
+                self.update_tool_call(update)
+            }
+            SessionUpdate::Plan(plan) => self.update_plan(plan),
+            SessionUpdate::UsageUpdate(usage) if is_task_notification(usage.meta.as_ref()) => {
+                let finished = self.subagents.finish_handed_back();
+                finished
+                    .iter()
+                    .flat_map(|id| self.redraw_subagent(id))
+                    .collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -423,7 +505,15 @@ impl Translator {
                     // unusable for everything after it, so an announcement
                     // with nothing to show yet carries an empty set rather
                     // than none.
-                    args: Some(json_to_struct(call.raw_input.as_ref()).unwrap_or_default()),
+                    args: Some(
+                        json_to_struct(
+                            self.subagents
+                                .arguments(&call.tool_call_id.to_string())
+                                .as_ref()
+                                .or(call.raw_input.as_ref()),
+                        )
+                        .unwrap_or_default(),
+                    ),
                     ..Default::default()
                 })),
             })),
@@ -464,7 +554,15 @@ impl Translator {
 
         let mut actions = Vec::new();
 
-        if let Some(args) = json_to_struct(update.fields.raw_input.as_ref()) {
+        let subagent_args = self.subagents.is_shown(&tool_call_id).then(|| {
+            self.subagents.record_own_update(&tool_call_id, update);
+            self.subagents.arguments(&tool_call_id)
+        });
+        let args = match &subagent_args {
+            Some(args) => args.as_ref(),
+            None => update.fields.raw_input.as_ref(),
+        };
+        if let Some(args) = json_to_struct(args) {
             actions.push(update_arguments_action(
                 &self.task_id,
                 message_id,
@@ -658,6 +756,148 @@ impl Translator {
         }
     }
 
+    /// Shows the agent's plan as Warp's todo list.
+    ///
+    /// ACP sends the whole plan every time any entry changes; Warp builds its list up from
+    /// operations and draws a list for each message that sets its items. So the list is set
+    /// once, in one message, and rewritten in place when entries come or go — Claude Code adds
+    /// its entries one call at a time, which would otherwise draw a list per entry. An entry
+    /// being done only marks it. The entry being worked on goes first, since Warp reads the
+    /// first pending todo as the current one.
+    fn update_plan(&mut self, plan: &Plan) -> Vec<ClientAction> {
+        use warp_multi_agent_api::message::update_todos::Operation;
+
+        let mut done: Vec<&str> = Vec::new();
+        let mut remaining: Vec<&str> = Vec::new();
+        for entry in &plan.entries {
+            match entry.status {
+                PlanEntryStatus::Completed => done.push(&entry.content),
+                PlanEntryStatus::InProgress => remaining.insert(0, &entry.content),
+                _ => remaining.push(&entry.content),
+            }
+        }
+        let pending: HashSet<String> = remaining.iter().map(|content| todo_id(content)).collect();
+        let done_ids: Vec<String> = done.iter().map(|content| todo_id(content)).collect();
+        let new_entries = pending
+            .iter()
+            .any(|id| !self.pending_todos.contains(id) && !self.completed_todos.contains(id));
+        let dropped_entries = self
+            .pending_todos
+            .iter()
+            .any(|id| !pending.contains(id) && !done_ids.contains(id));
+
+        let mut actions = Vec::new();
+        // Marking applies to the list as it then stands, so after a rewrite, which lists
+        // every entry as pending again, everything done is marked once more.
+        let to_mark: Vec<String> = match &self.todo_message_id {
+            Some(message_id) if new_entries || dropped_entries => {
+                actions.push(self.set_todo_list(message_id.clone(), &done, &remaining));
+                done_ids.clone()
+            }
+            Some(_) => done_ids
+                .iter()
+                .filter(|id| !self.completed_todos.contains(*id))
+                .cloned()
+                .collect(),
+            None => {
+                let message_id = (self.next_id)();
+                self.todo_message_id = Some(message_id.clone());
+                actions.push(self.todo_action(
+                    message_id,
+                    Operation::CreateTodoList(todo_list(&done, &remaining)),
+                ));
+                done_ids.clone()
+            }
+        };
+        self.pending_todos = pending;
+        self.completed_todos = done_ids.into_iter().collect();
+        if !to_mark.is_empty() {
+            let message_id = (self.next_id)();
+            actions.push(self.todo_action(
+                message_id,
+                Operation::MarkTodosCompleted(warp_multi_agent_api::MarkTodosCompleted {
+                    todo_ids: to_mark,
+                }),
+            ));
+        }
+        if !actions.is_empty() {
+            self.open_messages.clear();
+        }
+        actions
+    }
+
+    /// Rewrites the todo list message in place with the plan's entries.
+    fn set_todo_list(&self, message_id: String, done: &[&str], remaining: &[&str]) -> ClientAction {
+        use warp_multi_agent_api::message::update_todos::Operation;
+        ClientAction {
+            action: Some(client_action::Action::UpdateTaskMessage(UpdateTaskMessage {
+                task_id: self.task_id.0.clone(),
+                message: Some(Message {
+                    id: message_id,
+                    task_id: self.task_id.0.clone(),
+                    message: Some(MessageKind::UpdateTodos(
+                        warp_multi_agent_api::message::UpdateTodos {
+                            operation: Some(Operation::CreateTodoList(todo_list(done, remaining))),
+                        },
+                    )),
+                    ..Default::default()
+                }),
+                mask: Some(prost_types::FieldMask {
+                    paths: vec!["update_todos".to_owned()],
+                }),
+            })),
+        }
+    }
+
+    fn todo_action(
+        &self,
+        message_id: String,
+        operation: warp_multi_agent_api::message::update_todos::Operation,
+    ) -> ClientAction {
+        ClientAction {
+            action: Some(client_action::Action::AddMessagesToTask(AddMessagesToTask {
+                task_id: self.task_id.0.clone(),
+                messages: vec![Message {
+                    id: message_id,
+                    task_id: self.task_id.0.clone(),
+                    message: Some(MessageKind::UpdateTodos(
+                        warp_multi_agent_api::message::UpdateTodos {
+                            operation: Some(operation),
+                        },
+                    )),
+                    ..Default::default()
+                }],
+            })),
+        }
+    }
+
+    /// Folds prose a subagent wrote into its card.
+    fn subagent_text(&mut self, owner: &str, content: &ContentBlock) -> Vec<ClientAction> {
+        let ContentBlock::Text(text) = content else {
+            return Vec::new();
+        };
+        match self.subagents.record_text(owner, &text.text) {
+            true => self.redraw_subagent(owner),
+            false => Vec::new(),
+        }
+    }
+
+    /// Redraws the card of the subagent `owner` with what it has done so far.
+    fn redraw_subagent(&mut self, owner: &str) -> Vec<ClientAction> {
+        let Some(message_id) = self.tool_messages.get(owner).cloned() else {
+            return Vec::new();
+        };
+        let Some(args) = json_to_struct(self.subagents.arguments(owner).as_ref()) else {
+            return Vec::new();
+        };
+        vec![update_arguments_action(
+            &self.task_id,
+            message_id,
+            owner,
+            args,
+        )]
+    }
+
     /// Closes every open message so the next chunk starts a fresh one.    ///
     /// Call this when a prompt turn ends. Without it, output from the next
     /// turn would be appended to the previous turn's block.
@@ -685,6 +925,39 @@ impl std::fmt::Debug for Translator {
             .field("permission_options", &self.permission_options)
             .finish_non_exhaustive()
     }
+}
+
+/// Whether an update comes from Claude Code waking the agent to tell it a background task,
+/// such as a subagent, finished.
+fn is_task_notification(meta: Option<&agent_client_protocol::schema::v1::Meta>) -> bool {
+    meta.and_then(|meta| meta.get("_claude/origin"))
+        .and_then(|origin| origin.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        == Some("task-notification")
+}
+
+/// A todo list of the plan's entries, done ones first, in the order Warp shows them.
+fn todo_list(done: &[&str], remaining: &[&str]) -> warp_multi_agent_api::CreateTodoList {
+    warp_multi_agent_api::CreateTodoList {
+        initial_todos: done
+            .iter()
+            .chain(remaining)
+            .map(|content| warp_multi_agent_api::TodoItem {
+                id: todo_id(content),
+                title: (*content).to_owned(),
+                ..Default::default()
+            })
+            .collect(),
+    }
+}
+
+/// A todo id for a plan entry. ACP entries carry no id, so an entry is known by what it says.
+fn todo_id(content: &str) -> String {
+    // FNV-1a: stable across runs, unlike the standard library's hasher.
+    let hash = content.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    format!("plan-{hash:016x}")
 }
 
 /// Phrases the question shown above a permission dialog.

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    CancelNotification, ContentBlock, ImageContent, InitializeRequest, NewSessionRequest, PromptRequest, RequestPermissionRequest, ResourceLink,
+    CancelNotification, ClientCapabilities, ContentBlock, ImageContent, InitializeRequest, NewSessionRequest, PromptRequest, RequestPermissionRequest, ResourceLink,
     ResumeSessionRequest, SessionConfigId, SessionConfigKind, SessionConfigOption,
     SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions,
     SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, TextContent,
@@ -167,6 +167,16 @@ pub struct GoalSnapshot {
     pub iterations: Option<u64>,
     pub tokens_used: Option<u64>,
     pub token_budget: Option<u64>,
+}
+
+/// What this client can show beyond the protocol's baseline.
+///
+/// `subagent-transcript` asks Claude Code for its subagents' prose as well as
+/// their tool calls, so their progress cards can say what each is doing.
+fn client_capabilities() -> ClientCapabilities {
+    let mut meta = serde_json::Map::new();
+    meta.insert("subagent-transcript".to_owned(), serde_json::Value::Bool(true));
+    ClientCapabilities::new().meta(meta)
 }
 
 /// Reads a goal from the `_meta` of a session info update.
@@ -504,7 +514,10 @@ async fn run_session(
         )
         .connect_with(agent, |connection: ConnectionTo<Agent>| async move {
             let initialized = connection
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .send_request(
+                    InitializeRequest::new(ProtocolVersion::V1)
+                        .client_capabilities(client_capabilities()),
+                )
                 .block_task()
                 .await?;
             let accepts_images = initialized.agent_capabilities.prompt_capabilities.image;

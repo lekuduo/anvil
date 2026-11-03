@@ -76,13 +76,14 @@ use crate::ai::blocklist::inline_action::inline_action_header::{
 use crate::ai::blocklist::inline_action::inline_action_icons::{self, icon_size};
 use crate::ai::blocklist::inline_action::requested_action::RenderableAction;
 use crate::ai::blocklist::model::{AIBlockModel, AIBlockModelHelper};
+use crate::ai::blocklist::crab::render_crab;
 use crate::ai::blocklist::secret_redaction::{SecretRedactionState, redact_secrets_in_element};
 use crate::ai::blocklist::view_util::{
     FailedOutputPresentation, OUT_OF_CREDITS_SUBSCRIBE_LABEL, error_color,
     failed_output_presentation,
 };
 use crate::ai::blocklist::{BlocklistAIActionModel, ShellCommandExecutor, TextLocation};
-use crate::ai::loading::shimmering_warp_loading_text;
+use crate::ai::loading::shimmering_loading_text;
 use crate::ai::mcp::TemplatableMCPServerManager;
 use crate::code::editor::view::CodeEditorView;
 use crate::code::editor_management::CodeSource;
@@ -506,6 +507,7 @@ pub fn render_warping_indicator<V: View>(
     };
 
     let appearance = Appearance::as_ref(app);
+    let exchange_pick = exchange_crab_pick(&props, app);
 
     let mut buttons_row = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Center);
     let mut has_buttons = false;
@@ -574,6 +576,7 @@ pub fn render_warping_indicator<V: View>(
 
     render_warping_indicator_base(
         WarpingIndicatorProps {
+            exchange_pick,
             icon: should_render_waiting_icon.then(|| icons::gray_clock_icon(appearance).finish()),
             warping_indicator_text,
             non_shimmering_text,
@@ -608,6 +611,8 @@ pub struct WarpingIndicatorProps {
     pub buttons: Option<Box<dyn Element>>,
     pub is_passive_code_diff: bool,
     pub secondary_element: Option<Box<dyn Element>>,
+    /// Which exchange the status is for, which picks the pill crab's costume.
+    pub exchange_pick: u64,
 }
 
 /// Computes the fixed height of the warping-indicator footer.
@@ -643,6 +648,7 @@ pub fn render_warping_indicator_base(
         buttons,
         is_passive_code_diff,
         secondary_element,
+        exchange_pick,
     } = props;
     // Whether a secondary element (an agent tip or fallback-model explanation)
     // will be rendered on a second line below the warping text. Captured before
@@ -660,19 +666,36 @@ pub fn render_warping_indicator_base(
         MaybeShimmeringText::Shimmering { .. }
     );
 
-    let text = render_output_status_text(warping_indicator_text, appearance, app);
+    // The status and its timer sit in one pill with a crab pacing it, so the running state
+    // reads as one thing rather than text with a number tagged on. The crab faces the text
+    // and steps on the same tick the shimmer cycles at.
+    let pill = Flex::row()
+        .with_cross_axis_alignment(CrossAxisAlignment::Center)
+        .with_child(
+            Container::new(render_crab(exchange_crab(exchange_pick), 1.1, Some(status_crab_step()), false))
+                .with_margin_right(8.)
+                .finish(),
+        )
+        .with_child(render_output_status_text(warping_indicator_text, appearance, app))
+        .with_children(non_shimmering_text.map(|timer| {
+            Text::new_inline(
+                timer,
+                appearance.ui_font_family(),
+                appearance.monospace_font_size() - 2.,
+            )
+            .with_color(accent_status_color(appearance))
+            .finish()
+        }))
+        .finish();
+    let pill = Container::new(pill)
+        .with_horizontal_padding(8.)
+        .with_vertical_padding(3.)
+        .with_background(internal_colors::fg_overlay_1(appearance.theme()))
+        .with_corner_radius(CornerRadius::with_all(Radius::Pixels(14.)))
+        .finish();
 
     let text_content = {
-        let mut row = Flex::row().with_child(Shrinkable::new(1., text).finish());
-
-        if let Some(non_shimmering) = non_shimmering_text {
-            let additional = render_output_status_text(
-                MaybeShimmeringText::Static(non_shimmering.into()),
-                appearance,
-                app,
-            );
-            row = row.with_child(Shrinkable::new(1., additional).finish());
-        }
+        let mut row = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Center).with_child(Shrinkable::new(1., pill).finish());
 
         if let Some(suffix) = non_shimmering_suffix {
             row = row.with_child(Shrinkable::new(1., suffix).finish());
@@ -770,6 +793,40 @@ pub fn render_warping_indicator_base(
     }
 }
 
+/// The accent the status pill's timer is shown in.
+fn accent_status_color(appearance: &Appearance) -> pathfinder_color::ColorU {
+    appearance.theme().accent().into_solid()
+}
+
+/// The costume pacing the status pill, picked by the exchange so each of the user's
+/// questions gets its own crab.
+fn exchange_crab(pick: u64) -> crate::ai::blocklist::crab::Costume {
+    crate::ai::blocklist::crab::Costume::for_index((pick % 6) as usize)
+}
+pub(crate) fn exchange_crab_pick<V: View>(props: &WarpingProps<'_, V>, app: &AppContext) -> u64 {
+    props
+        .model
+        .exchange_id(app)
+        .and_then(|id| uuid::Uuid::parse_str(&id.to_string()).ok())
+        .map(|uuid| u64::from_le_bytes(uuid.as_bytes()[..8].try_into().unwrap_or([0; 8])))
+        .unwrap_or(0)
+}
+
+/// Which of the walk's frames the pill's crab is on.
+///
+/// The status bar's tick rebuilds the view once a second while the agent works, and that
+/// rebuild is the only moment the frame number is re-read, so the walk is one step per
+/// second.
+fn status_crab_step() -> u8 {
+    // The status bar's tick rebuilds this view once a second while the agent works, which
+    // is the only moment the frame number is re-read, so the walk is one step per second.
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    ((seconds % 2) as u8) + 1
+}
+
 /// Render output text as shown in the "stopped" and "loading" status banners
 pub fn render_output_status_text(
     label: MaybeShimmeringText,
@@ -795,7 +852,7 @@ pub fn render_output_status_text(
         MaybeShimmeringText::Shimmering {
             text,
             shimmering_text_handle,
-        } => shimmering_warp_loading_text(
+        } => shimmering_loading_text(
             text.to_string(),
             appearance.monospace_font_size() - 2.,
             shimmering_text_handle,
@@ -3641,7 +3698,6 @@ pub fn render_user_avatar(
     let avatar = Avatar::new(
         profile_image_path
             .cloned()
-            .or_else(crate::ui_components::avatar::local_avatar_path)
             .map(|url| AvatarContent::Image {
                 url,
                 display_name: user_display_name.to_owned(),

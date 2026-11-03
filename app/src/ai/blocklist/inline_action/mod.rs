@@ -14,6 +14,7 @@ pub(crate) mod requested_command;
 pub(crate) mod requested_command_attribution;
 pub(crate) mod run_agents_card_view;
 pub(super) mod search_codebase;
+pub(crate) mod subagent_card;
 pub(crate) mod search_results_common;
 pub(crate) mod suggested_unit_tests;
 pub(super) mod web_fetch;
