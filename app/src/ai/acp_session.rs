@@ -234,13 +234,56 @@ pub(crate) const SKILLS_COMMAND: &str = "skills";
 
 /// Claude Code's own commands, which it reports in the same list as skills.
 const CLAUDE_CODE_COMMANDS: &[&str] = &[
-    "add-dir", "agents", "autocompact", "bug", "clear", "color", "compact", "config", "context",
-    "cost", "doctor", "effort", "exit", "export", "fast", "focus", "goal", "heapdump", "help",
-    "hooks", "ide", "init", "insights", "install-github-app", "list-agents", "login", "logout",
-    "mcp", "memory", "model", "output-style", "permissions", "plugin", "pr-comments",
-    "privacy-settings", "recap", "release-notes", "reload-plugins", "reload-skills", "rename",
-    "resume", "review", "rewind", "status", "statusline", "terminal-setup", "todos", "upgrade",
-    "usage", "vim",
+    "add-dir",
+    "agents",
+    "autocompact",
+    "bug",
+    "clear",
+    "color",
+    "compact",
+    "config",
+    "context",
+    "cost",
+    "doctor",
+    "effort",
+    "exit",
+    "export",
+    "fast",
+    "focus",
+    "goal",
+    "heapdump",
+    "help",
+    "hooks",
+    "ide",
+    "init",
+    "insights",
+    "install-github-app",
+    "list-agents",
+    "login",
+    "logout",
+    "mcp",
+    "memory",
+    "model",
+    "output-style",
+    "permissions",
+    "plugin",
+    "pr-comments",
+    "privacy-settings",
+    "recap",
+    "release-notes",
+    "reload-plugins",
+    "reload-skills",
+    "rename",
+    "resume",
+    "review",
+    "rewind",
+    "status",
+    "statusline",
+    "terminal-setup",
+    "todos",
+    "upgrade",
+    "usage",
+    "vim",
 ];
 
 /// Whether `name`, reported by `harness` as a command, is one of its skills.
@@ -342,7 +385,9 @@ fn bundled_adapter_path(relative: &str) -> Option<String> {
         let candidates = [
             // An app bundle carries them in Contents/Resources, beside the
             // Contents/MacOS the executable runs from.
-            root.parent()?.parent()?.join("Resources/acp-adapters/node_modules"),
+            root.parent()?
+                .parent()?
+                .join("Resources/acp-adapters/node_modules"),
             root.parent()?.join("vendor/acp-adapters/node_modules"),
             root.parent()?
                 .parent()?
@@ -553,6 +598,11 @@ pub(crate) struct AcpSessionModel {
 }
 
 impl AcpSessionModel {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn terminal(&self, id: &str) -> Option<acp_bridge::terminal::TerminalHandle> {
+        self.session.terminal(id)
+    }
+
     /// Starts `command` as an agent.
     ///
     /// Spawning the agent can fail — the command may not exist — so it happens
@@ -584,13 +634,8 @@ impl AcpSessionModel {
         } else {
             Vec::new()
         };
-        let (session, events) = Session::start(
-            &launch.command,
-            &launch.env,
-            cwd.clone(),
-            task_id,
-            resume,
-        )?;
+        let (session, events) =
+            Session::start(&launch.command, &launch.env, cwd.clone(), task_id, resume)?;
         Ok(PendingSession {
             session,
             events,
@@ -807,7 +852,10 @@ impl AcpSessionModel {
             attachments,
             ..
         } = prompt;
-        log::info!("acp prompt: {shown:?} with {} attachments", attachments.len());
+        log::info!(
+            "acp prompt: {shown:?} with {} attachments",
+            attachments.len()
+        );
         self.open_turn(Some(shown), ctx);
         self.send_prompt(text, attachments);
     }
@@ -1012,7 +1060,10 @@ impl AcpSessionModel {
         if self.terminal_surface_id == terminal_surface_id {
             return;
         }
-        log::info!("acp session for {:?} moved to a new pane", self.conversation_id);
+        log::info!(
+            "acp session for {:?} moved to a new pane",
+            self.conversation_id
+        );
         // Questions shown in the old pane cannot be answered from the new one.
         // A permission the agent is waiting on is refused rather than left to
         // hang its turn; a setting is simply asked again when wanted.
@@ -1227,7 +1278,10 @@ impl AcpSessionModel {
         }
         let skill_count = self.skills().len();
         if skill_count > 0 {
-            entries.push((SKILLS_COMMAND.to_owned(), format!("列出 {skill_count} 个 skills")));
+            entries.push((
+                SKILLS_COMMAND.to_owned(),
+                format!("列出 {skill_count} 个 skills"),
+            ));
         }
         let taken: Vec<String> = entries.iter().map(|(name, _)| name.clone()).collect();
         entries.extend(
@@ -1455,6 +1509,16 @@ impl AcpSessionModel {
                 );
                 self.make_answerable(&question_id, ctx);
             }
+            SessionEvent::PromptFailed { error } => {
+                log::warn!("acp prompt failed: {error}");
+                if let Some(task_id) = self.current_task_id(ctx) {
+                    let actions = acp_bridge::status_message(
+                        &task_id,
+                        &format!("The agent could not answer: {error}"),
+                    );
+                    self.apply_actions(actions, ctx);
+                }
+            }
             SessionEvent::SettingFailed { error } => {
                 log::warn!("acp {error}");
                 if let Some(task_id) = self.current_task_id(ctx) {
@@ -1488,10 +1552,22 @@ impl AcpSessionModel {
                 session_id,
                 steering,
                 goal_actions,
+                resume_failure,
             } => {
                 log::info!(
                     "acp session started: {session_id} (steering: {steering}, goal: {goal_actions:?})"
                 );
+                if let Some(reason) = resume_failure {
+                    log::warn!("acp session could not be resumed, started a new one: {reason}");
+                    if let Some(task_id) = self.current_task_id(ctx) {
+                        let actions = acp_bridge::status_message(
+                            &task_id,
+                            "The earlier session could not be resumed, so this is a new one: \
+                             the agent doesn't remember the conversation above.",
+                        );
+                        self.apply_actions(actions, ctx);
+                    }
+                }
                 self.steering = steering;
                 self.goal_actions = goal_actions;
                 self.remember_session(session_id);
@@ -1528,6 +1604,15 @@ impl AcpSessionModel {
             SessionEvent::Closed { error } => {
                 if let Some(error) = error {
                     log::warn!("the agent session ended in failure: {error}");
+                    // Otherwise the conversation just goes quiet, and every later question
+                    // waits on an agent that is gone.
+                    if let Some(task_id) = self.current_task_id(ctx) {
+                        let actions = acp_bridge::status_message(
+                            &task_id,
+                            &format!("The agent session ended: {error}"),
+                        );
+                        self.apply_actions(actions, ctx);
+                    }
                 }
                 // Nothing will answer what is still waiting, and the exchange
                 // the last turn opened would otherwise keep the input blocked.

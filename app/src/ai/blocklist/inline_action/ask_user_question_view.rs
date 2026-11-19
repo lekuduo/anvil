@@ -156,6 +156,38 @@ fn ask_user_question_view_state(
     }
 }
 
+fn initial_question_button_index(current: Option<AskUserQuestionCurrent<'_>>) -> Option<usize> {
+    let current = current?;
+    let AskUserQuestionType::MultipleChoice {
+        options,
+        supports_other,
+        ..
+    } = &current.question.question_type;
+    if let Some(draft) = current.draft {
+        if *supports_other && (draft.is_other_input_active || draft.other_text.is_some()) {
+            return Some(options.len());
+        }
+        if let Some(index) = draft
+            .selected_option_indices
+            .iter()
+            .copied()
+            .filter(|index| *index < options.len())
+            .min()
+        {
+            return Some(index);
+        }
+    }
+    // The question schema has no current-value field; ACP settings persist it in the choice label.
+    options
+        .iter()
+        .position(|option| {
+            option
+                .label
+                .ends_with(acp_bridge::CURRENT_SETTING_CHOICE_SUFFIX)
+        })
+        .or_else(|| (!options.is_empty() || *supports_other).then_some(0))
+}
+
 /// Determines whether question-control rebuilds preserve or reset button selection.
 #[derive(Clone, Copy)]
 enum AskUserQuestionRebuildMode {
@@ -264,6 +296,14 @@ impl AskUserQuestionView {
         ctx.subscribe_to_model(&action_model, |me, _, event, ctx| {
             if event.action_id() != me.action_id() {
                 return;
+            }
+
+            if matches!(
+                event,
+                BlocklistAIActionEvent::ActionBlockedOnUserConfirmation(_)
+            ) && ctx.is_self_focused()
+            {
+                me.focus_current_question(ctx);
             }
 
             if matches!(event, BlocklistAIActionEvent::FinishedAction { .. }) {
@@ -420,6 +460,9 @@ impl AskUserQuestionView {
             None
         };
         let buttons = Self::build_question_buttons(current, text_input.as_ref());
+        let selected_button_index = selected_button_index
+            .filter(|index| *index < buttons.len())
+            .or_else(|| initial_question_button_index(current));
         AskUserQuestionInteractiveViews {
             buttons: ctx.add_typed_action_view(|ctx| {
                 NumberShortcutButtons::new_with_config(
@@ -427,6 +470,7 @@ impl AskUserQuestionView {
                     selected_button_index,
                     NumberShortcutButtonsConfig::new()
                         .with_keyboard_navigation()
+                        .with_persistent_selection()
                         .with_enter_to_activate(false)
                         .with_scroll_state(options_scroll_state),
                     ctx,
@@ -581,6 +625,7 @@ impl AskUserQuestionView {
         rebuild_mode: AskUserQuestionRebuildMode,
         ctx: &mut ViewContext<Self>,
     ) {
+        let had_button_focus = self.buttons.is_self_or_child_focused(ctx);
         let selected_button_index = match rebuild_mode {
             AskUserQuestionRebuildMode::PreserveSelection => self
                 .buttons
@@ -601,6 +646,20 @@ impl AskUserQuestionView {
 
         self.buttons = buttons;
         self.text_input = text_input;
+        if had_button_focus {
+            self.focus_current_question(ctx);
+        }
+    }
+
+    fn focus_current_question(&self, ctx: &mut ViewContext<Self>) {
+        if !self.is_waiting_on_user_answers(ctx) || self.session.current().is_none() {
+            return;
+        }
+        if let Some(text_input) = &self.text_input {
+            ctx.focus(text_input);
+        } else if self.session.is_editing() {
+            ctx.focus(&self.buttons);
+        }
     }
 
     fn abort_auto_advance(&mut self) {
@@ -1188,16 +1247,8 @@ impl View for AskUserQuestionView {
     }
 
     fn on_focus(&mut self, focus_ctx: &FocusContext, ctx: &mut ViewContext<Self>) {
-        if !focus_ctx.is_self_focused()
-            || !self.is_waiting_on_user_answers(ctx)
-            || self.session.current().is_none()
-        {
-            return;
-        }
-        if let Some(text_input) = &self.text_input {
-            ctx.focus(text_input);
-        } else if self.session.is_editing() {
-            ctx.focus(&self.buttons);
+        if focus_ctx.is_self_focused() {
+            self.focus_current_question(ctx);
         }
     }
 }

@@ -10,9 +10,10 @@ use warp_core::ui::theme::color::internal_colors;
 use warpui::elements::{
     Border, ChildAnchor, Container, CornerRadius, DispatchEventResult, DropShadow, EventHandler,
     Flex, MainAxisAlignment, MainAxisSize, MouseStateHandle, ParentAnchor, ParentElement, Radius,
-    Shrinkable, Wrap,
+    Shrinkable, Text, Wrap,
 };
 use warpui::fonts::{Properties, Style, Weight};
+use warpui::ui_components::button::ButtonVariant;
 use warpui::ui_components::chip::Chip;
 use warpui::ui_components::components::{Coords, UiComponent, UiComponentStyles};
 use warpui::{AppContext, Element, SingletonEntity};
@@ -20,8 +21,11 @@ use warpui::{AppContext, Element, SingletonEntity};
 use super::common::{FindContext, render_query_text, render_user_avatar};
 use crate::ai::blocklist::AttachmentType;
 use crate::ai::blocklist::block::view_impl::common::UserQueryProps;
-use crate::ai::blocklist::block::{AIBlockAction, DetectedLinksState, SecretRedactionState};
+use crate::ai::blocklist::block::{
+    AIBlockAction, DetectedLinksState, SecretRedactionState, TextLocation, query_preview,
+};
 use crate::appearance::Appearance;
+use crate::terminal::safe_mode_settings::get_secret_obfuscation_mode;
 use crate::ui_components::blended_colors;
 use crate::ui_components::icons::Icon;
 use crate::util::time_format::format_message_timestamp;
@@ -44,6 +48,8 @@ pub(super) struct Props<'a> {
     pub(super) avatar_color: Option<ColorU>,
     pub(super) query_sent_at: Option<DateTime<Local>>,
     pub(super) query_timestamp_tooltip_handle: &'a MouseStateHandle,
+    pub(super) query_preview_button_handle: &'a MouseStateHandle,
+    pub(super) query_copy_button_handle: &'a MouseStateHandle,
     pub(super) query_and_index: Option<(&'a str, usize)>,
     pub(super) query_prefix_highlight_len: Option<usize>,
     pub(super) detected_links_state: &'a DetectedLinksState,
@@ -64,6 +70,8 @@ pub(super) fn maybe_render(props: Props, app: &AppContext) -> Option<Box<dyn Ele
             props.avatar_color,
             props.query_sent_at,
             props.query_timestamp_tooltip_handle.clone(),
+            props.query_preview_button_handle,
+            props.query_copy_button_handle,
             props.detected_links_state,
             props.secret_redaction_state,
             input_index,
@@ -86,6 +94,8 @@ pub(crate) fn render_query(
     avatar_color: Option<ColorU>,
     query_sent_at: Option<DateTime<Local>>,
     query_timestamp_tooltip_handle: MouseStateHandle,
+    query_preview_button_handle: &MouseStateHandle,
+    query_copy_button_handle: &MouseStateHandle,
     detected_links_state: &DetectedLinksState,
     secret_redaction_state: &SecretRedactionState,
     input_index: usize,
@@ -142,23 +152,71 @@ pub(crate) fn render_query(
         style: Style::Normal,
         weight: Weight::Bold,
     };
-    // The query already includes the /plan prefix when in plan mode via display_user_query()
-    let text_element = render_query_text(
-        UserQueryProps {
-            text: query.to_owned(),
-            query_prefix_highlight_len,
-            detected_links_state,
-            secret_redaction_state,
-            input_index,
-            is_selecting,
-            is_ai_input_enabled,
-            find_context,
-            font_properties: &properties,
-        },
-        app,
-    );
+    let preview = query_preview::preview(query);
+    let is_truncated = preview.len() < query.len();
+    let text_element = if is_truncated {
+        Text::new(
+            query_preview::display_text(
+                preview,
+                secret_redaction_state.secrets_for_location(&TextLocation::Query { input_index }),
+                get_secret_obfuscation_mode(app).is_visually_obfuscated(),
+            ),
+            appearance.monospace_font_family(),
+            appearance.monospace_font_size(),
+        )
+        .with_style(properties)
+        .with_color(blended_colors::text_main(
+            appearance.theme(),
+            appearance.theme().surface_1(),
+        ))
+        .with_selection_color(if is_ai_input_enabled {
+            appearance
+                .theme()
+                .text_selection_as_context_color()
+                .into_solid()
+        } else {
+            appearance.theme().text_selection_color().into_solid()
+        })
+    } else {
+        render_query_text(
+            UserQueryProps {
+                text: query.to_owned(),
+                query_prefix_highlight_len,
+                detected_links_state,
+                secret_redaction_state,
+                input_index,
+                is_selecting,
+                is_ai_input_enabled,
+                find_context,
+                font_properties: &properties,
+            },
+            app,
+        )
+    };
 
     let mut query = Flex::column().with_child(text_element.finish());
+
+    if is_truncated {
+        let controls = Flex::row()
+            .with_cross_axis_alignment(warpui::elements::CrossAxisAlignment::Center)
+            .with_child(query_button(
+                "查看全文…",
+                query_preview_button_handle,
+                AIBlockAction::OpenQueryPreview,
+                appearance,
+            ))
+            .with_child(query_button(
+                "复制全文",
+                query_copy_button_handle,
+                AIBlockAction::CopyQuery,
+                appearance,
+            ));
+        query.add_child(
+            Container::new(controls.finish())
+                .with_padding_top(6.)
+                .finish(),
+        );
+    }
 
     if FeatureFlag::ImageAsContext.is_enabled() {
         query = query.with_child(render_attachments(attachments, appearance));
@@ -168,6 +226,21 @@ pub(crate) fn render_query(
         .with_cross_axis_alignment(warpui::elements::CrossAxisAlignment::Start)
         .with_child(avatar)
         .with_child(Shrinkable::new(1., query.finish()).finish())
+        .finish()
+}
+
+pub(crate) fn query_button<A: warpui::Action + Clone>(
+    label: &str,
+    mouse_state: &MouseStateHandle,
+    action: A,
+    appearance: &Appearance,
+) -> Box<dyn Element> {
+    appearance
+        .ui_builder()
+        .button(ButtonVariant::Text, mouse_state.clone())
+        .with_text_label(label.to_owned())
+        .build()
+        .on_click(move |ctx, _, _| ctx.dispatch_typed_action(action.clone()))
         .finish()
 }
 

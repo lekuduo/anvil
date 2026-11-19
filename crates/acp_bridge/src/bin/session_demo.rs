@@ -123,14 +123,21 @@ fn main() -> anyhow::Result<()> {
                 session_id,
                 steering,
                 goal_actions,
+                resume_failure,
             } => {
                 eprintln!("▸ session {session_id} (steering: {steering}, goal: {goal_actions:?})");
+                if let Some(reason) = resume_failure {
+                    eprintln!("▸ could not resume, started a new session: {reason}");
+                }
             }
             SessionEvent::GoalChanged { goal } => {
                 eprintln!("▸ goal: {goal:?}");
             }
             SessionEvent::GoalControlFailed { error } => {
                 eprintln!("▸ goal control failed: {error}");
+            }
+            SessionEvent::PromptFailed { error } => {
+                eprintln!("▸ prompt failed: {error}");
             }
             SessionEvent::Steered { outcome } => {
                 eprintln!("▸ steered: {outcome:?}");

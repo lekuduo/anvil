@@ -28,6 +28,7 @@ mod permissions;
 mod persistence;
 pub mod prompt;
 pub(crate) mod crab;
+pub(crate) mod saved_reply_panel;
 pub(crate) mod subagents_panel;
 pub mod suggested_agent_mode_workflow_modal;
 pub mod suggested_rule_modal;

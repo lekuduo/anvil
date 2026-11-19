@@ -24,4 +24,11 @@ anyhow.workspace = true
 shell-words.workspace = true
 clap.workspace = true
 url.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+portable-pty = "0.9.0"
+vt100 = "0.15.2"
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true

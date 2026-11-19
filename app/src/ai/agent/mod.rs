@@ -12,7 +12,7 @@ pub(crate) mod request_metadata;
 pub(crate) mod task;
 mod task_store;
 pub(super) mod telemetry;
-pub(super) mod util;
+pub(crate) mod util;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
@@ -3405,6 +3405,29 @@ impl AIAgentExchange {
             .filter_map(|input| input.display_query())
             .collect();
         user_queries.join("\n")
+    }
+
+    /// The text of this exchange's output as markdown, leaving out its tool calls.
+    pub fn format_output_text_as_markdown(&self) -> String {
+        let Some(output) = self.output_status.output() else {
+            return String::new();
+        };
+        let mut parts = Vec::new();
+        for message in &output.get().messages {
+            let AIAgentOutputMessageType::Text(text) = &message.message else {
+                continue;
+            };
+            for section in &text.sections {
+                let part = match section {
+                    AIAgentTextSection::PlainText { text } => text.text().to_string(),
+                    section => format!("{}", MarkdownTextSection(section)),
+                };
+                if !part.trim().is_empty() {
+                    parts.push(part.trim_end().to_owned());
+                }
+            }
+        }
+        parts.join("\n\n")
     }
 
     /// Format the output part of this exchange for copying to clipboard.

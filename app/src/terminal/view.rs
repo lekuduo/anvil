@@ -6,17 +6,17 @@ pub mod block_onboarding;
 pub(crate) mod blocklist_filter;
 mod bookmarks;
 pub(crate) mod context_menu;
-pub(crate) mod local_agent_picker;
 pub mod init;
 pub mod inline_banner;
 pub mod load_ai_conversation;
+pub(crate) mod local_agent_picker;
 pub(crate) mod queued_prompts_panel;
 #[cfg(test)]
 #[path = "view/queued_prompts_tests.rs"]
 mod queued_prompts_tests;
 use ai::agent::action::InsertReviewComment;
-use warp_cli::agent::Harness;
 pub use load_ai_conversation::ConversationRestorationInNewPaneType;
+use warp_cli::agent::Harness;
 // TODO(advait): if we align on prompt suggestions banner in Input, move code out of inline_banner mod.
 pub(crate) mod init_environment;
 mod init_project;
@@ -137,7 +137,7 @@ use uuid::Uuid;
 use vec1::vec1;
 use warp_completer::meta::Span;
 use warp_core::r#async::debounce;
-use warp_core::channel::ChannelState;
+use warp_core::channel::{Channel, ChannelState};
 use warp_core::command::ExitCode;
 use warp_core::context_flag::ContextFlag;
 use warp_core::semantic_selection::SemanticSelection;
@@ -3487,8 +3487,8 @@ impl TerminalView {
                     // A conversation with content but no entry in this pane — one opened from
                     // the conversation list, or restored without its entry — would otherwise be
                     // left reachable only from that list once the view is left.
-                    let lacks_entry_here = !was_new
-                        && !me.has_agent_view_entry_block(*conversation_id);
+                    let lacks_entry_here =
+                        !was_new && !me.has_agent_view_entry_block(*conversation_id);
                     let should_insert = (!me
                         .last_visible_item_is_agent_view_block_for_conversation(*conversation_id)
                         && (has_init_steps || was_modified || lacks_entry_here)
@@ -3906,7 +3906,11 @@ impl TerminalView {
                 });
                 ctx.emit(Event::SummarizationCancelDialogToggled { is_open: *is_open });
             }
-            BlocklistAIStatusBarEvent::Stop => me.ctrl_c(ctx),
+            BlocklistAIStatusBarEvent::Stop => {
+                if !me.cancel_active_acp_turn(ctx) {
+                    me.ctrl_c(ctx);
+                }
+            }
         });
 
         let ai_render_context = Rc::new(RefCell::new(BlocklistAIRenderContext {
@@ -6801,7 +6805,7 @@ impl TerminalView {
                     }
                 }
 
-                self.maybe_send_agent_mode_desktop_notification(conversation_id, ctx);
+                self.maybe_send_agent_mode_desktop_notification(conversation_id, false, ctx);
 
                 // Show AI credits modal for cloud-mode out-of-credits failures.
                 if FeatureFlag::CloudMode.is_enabled()
@@ -8087,6 +8091,48 @@ impl TerminalView {
         }
     }
 
+    /// Says what the agent is waiting on the user for.
+    fn blocked_notification_summary(
+        &self,
+        title: String,
+        app: &AppContext,
+    ) -> AIBlockNotificationSummary {
+        // Anvil's agents are Claude Code and Codex, not Warp's.
+        let agent = if ChannelState::channel() == Channel::Oss {
+            "The agent"
+        } else {
+            "Warp Agent"
+        };
+        let reason = self
+            .ai_action_model
+            .as_ref(app)
+            .get_pending_action(app)
+            .map(|action| match &action.action {
+                AIAgentActionType::RequestCommandOutput { command, .. } => {
+                    format!("{agent} needs your permission to run `{command}`")
+                }
+                AIAgentActionType::ReadFiles(..) => {
+                    format!("{agent} needs your permission to read files")
+                }
+                AIAgentActionType::SearchCodebase(..) => {
+                    format!("{agent} needs your permission to search your codebase")
+                }
+                AIAgentActionType::RequestFileEdits { .. } => {
+                    format!("{agent} needs your permission to edit a file")
+                }
+                AIAgentActionType::WriteToLongRunningShellCommand { .. } => format!(
+                    "{agent} needs your permission to interact with a running shell command"
+                ),
+                _ => format!("{agent} needs your confirmation to continue"),
+            })
+            .unwrap_or_else(|| format!("{agent} needs your confirmation to continue"));
+        AIBlockNotificationSummary {
+            success: false,
+            title,
+            description: reason,
+        }
+    }
+
     fn get_ai_notification_summary(
         &self,
         conversation: &AIConversation,
@@ -8095,35 +8141,7 @@ impl TerminalView {
         let title = conversation.title()?.to_string();
 
         if conversation.status().is_blocked() {
-            let reason = self
-                .ai_action_model
-                .as_ref(app)
-                .get_pending_action(app)
-                .map(|action| match &action.action {
-                    AIAgentActionType::RequestCommandOutput { command, .. } => {
-                        format!("Warp Agent needs your permission to run `{command}`")
-                    }
-                    AIAgentActionType::ReadFiles(..) => {
-                        "Warp Agent needs your permission to read files".to_string()
-                    }
-                    AIAgentActionType::SearchCodebase(..) => {
-                        "Warp Agent needs your permission to search your codebase".to_string()
-                    }
-                    AIAgentActionType::RequestFileEdits { .. } => {
-                        "Warp Agent needs your permission to edit a file".to_string()
-                    }
-                    AIAgentActionType::WriteToLongRunningShellCommand { .. } => {
-                        "Warp Agent needs your permission to interact with a running shell command"
-                            .to_string()
-                    }
-                    _ => "Warp Agent needs your confirmation to continue".to_string(),
-                })
-                .unwrap_or("Warp Agent needs your confirmation to continue".to_string());
-            return Some(AIBlockNotificationSummary {
-                success: false,
-                title,
-                description: reason,
-            });
+            return Some(self.blocked_notification_summary(title, app));
         } else if conversation.status().is_in_progress() {
             return None;
         }
@@ -9247,6 +9265,32 @@ impl TerminalView {
         self.write_user_bytes_to_pty(vec![escape_sequences::C0::ETX], ctx);
     }
 
+    fn cancel_active_acp_turn(&mut self, ctx: &mut ViewContext<Self>) -> bool {
+        if !FeatureFlag::AgentView.is_enabled()
+            || !self.agent_view_controller.as_ref(ctx).is_active()
+        {
+            return false;
+        }
+
+        let Some(session) = self
+            .agent_view_controller
+            .as_ref(ctx)
+            .agent_view_state()
+            .active_conversation_id()
+            .and_then(|conversation_id| {
+                crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
+                    .get(&conversation_id)
+                    .cloned()
+            })
+            .filter(|session| session.as_ref(ctx).is_turn_running())
+        else {
+            return false;
+        };
+
+        session.update(ctx, |session, ctx| session.cancel(ctx));
+        true
+    }
+
     fn handle_ctrl_c_input_event(
         &mut self,
         cleared_buffer_len: usize,
@@ -9277,19 +9321,7 @@ impl TerminalView {
             // A local agent's turn runs outside Warp's response streams, so
             // the paths below that stop Warp's agent find nothing to stop.
             // ctrl-c stops the agent itself while it is working.
-            if let Some(session) = self
-                .agent_view_controller
-                .as_ref(ctx)
-                .agent_view_state()
-                .active_conversation_id()
-                .and_then(|conversation_id| {
-                    crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
-                        .get(&conversation_id)
-                        .cloned()
-                })
-                .filter(|session| session.as_ref(ctx).is_turn_running())
-            {
-                session.update(ctx, |session, ctx| session.cancel(ctx));
+            if self.cancel_active_acp_turn(ctx) {
                 return;
             }
 
@@ -16572,9 +16604,15 @@ impl TerminalView {
     /// May become separate triggers if we show sub-tasks in the UI.
     /// Note that this does NOT handle agent mode toast notifications in-app.
     /// Those are handled in the workspace view on AgentManagementEvent::ConversationNeedsAttention.
+    ///
+    /// `awaiting_user` is set when an action has just stopped to wait on the user. The
+    /// conversation's status can't be trusted then: an agent that sends a tool call alongside its
+    /// permission request, as ACP agents do, starts the tool call right after, which marks the
+    /// conversation in progress again before this runs.
     fn maybe_send_agent_mode_desktop_notification(
         &mut self,
         conversation_id: &AIConversationId,
+        awaiting_user: bool,
         ctx: &mut ViewContext<Self>,
     ) {
         if !self.is_navigated_away_from_window(ctx) {
@@ -16586,16 +16624,23 @@ impl TerminalView {
             return;
         };
         if conversation.is_entirely_passive()
-            || !conversation.status().should_trigger_notification()
+            || !(awaiting_user || conversation.status().should_trigger_notification())
         {
             return;
         }
 
-        let Some(block_summary) = self.get_ai_notification_summary(conversation, ctx) else {
+        let block_summary = if awaiting_user {
+            conversation
+                .title()
+                .map(|title| self.blocked_notification_summary(title.to_string(), ctx))
+        } else {
+            self.get_ai_notification_summary(conversation, ctx)
+        };
+        let Some(block_summary) = block_summary else {
             return;
         };
 
-        let trigger = if conversation.status().is_blocked() {
+        let trigger = if awaiting_user || conversation.status().is_blocked() {
             NotificationsTrigger::NeedsAttention
         } else {
             NotificationsTrigger::AgentTaskCompleted(block_summary.success)
@@ -21166,7 +21211,7 @@ impl TerminalView {
                     return;
                 }
                 self.focus_ai_block_if_self_focused(&block, ctx);
-                self.maybe_send_agent_mode_desktop_notification(&conversation_id, ctx);
+                self.maybe_send_agent_mode_desktop_notification(&conversation_id, true, ctx);
             }
             AIBlockEvent::PassiveCodeDiffLoaded => {
                 if is_restored {
@@ -21185,7 +21230,7 @@ impl TerminalView {
                 // With MAA, it's possible for an exchange to contain many tasks.
                 // This means an AI block may "finish" before the entire AI response is complete.
                 if self.active_ai_block(ctx).is_none() {
-                    self.maybe_send_agent_mode_desktop_notification(&conversation_id, ctx);
+                    self.maybe_send_agent_mode_desktop_notification(&conversation_id, false, ctx);
                     if self.is_todo_popup_visible {
                         self.is_todo_popup_visible = false;
                     }
@@ -21622,6 +21667,13 @@ impl TerminalView {
             .any(|ai_block| ai_block.has_any_imported_comments())
     }
 
+    /// The live AI block whose question or permission prompt is waiting on the user, if any.
+    fn ai_block_awaiting_confirmation(&self, ctx: &AppContext) -> Option<ViewHandle<AIBlock>> {
+        self.active_ai_block(ctx)
+            .filter(|block| block.as_ref(ctx).is_blocked_on_user_confirmation(ctx))
+            .cloned()
+    }
+
     fn active_ai_block(&self, ctx: &AppContext) -> Option<&ViewHandle<AIBlock>> {
         // Skip trailing non-AI items (usage footers) as they don't impact the conversation state.
         let candidate = self
@@ -21889,7 +21941,9 @@ impl TerminalView {
                     ctx.focus(&ssh_choice_view);
                 }
                 _ => {
-                    if let (Some(active_ai_block_view_handle), false) =
+                    if let Some(block) = self.ai_block_awaiting_confirmation(ctx) {
+                        block.update(ctx, |block, ctx| block.try_steal_focus(ctx));
+                    } else if let (Some(active_ai_block_view_handle), false) =
                         (self.active_ai_block(ctx), is_input_visible)
                     {
                         ctx.focus(active_ai_block_view_handle);
@@ -29019,11 +29073,13 @@ impl View for TerminalView {
             stack.add_positioned_overlay_child(
                 ChildView::new(picker).finish(),
                 OffsetPositioning::offset_from_save_position_element(
-                    self.input.as_ref(app).editor_save_position_id(),
+                    self.input
+                        .as_ref(app)
+                        .local_agent_picker_save_position_id(app),
                     vec2f(0., -6.),
                     PositionedElementOffsetBounds::WindowByPosition,
-                    PositionedElementAnchor::TopLeft,
-                    ChildAnchor::BottomLeft,
+                    PositionedElementAnchor::TopRight,
+                    ChildAnchor::BottomRight,
                 ),
             );
         }
@@ -29380,6 +29436,10 @@ impl View for TerminalView {
             // its keyboard-navigable buttons stay interactive.
             if let Some(ssh_choice_view) = self.active_ssh_remote_server_choice_block() {
                 ctx.focus(&ssh_choice_view);
+            } else if let Some(block) = self.ai_block_awaiting_confirmation(ctx) {
+                // A question raised while the pane was out of focus never got focus itself, so
+                // its number shortcuts would be dead until the user clicked into it.
+                block.update(ctx, |block, ctx| block.try_steal_focus(ctx));
             }
 
             ctx.notify();
@@ -29530,7 +29590,9 @@ impl View for TerminalView {
         )
         .is_some()
         {
-            context.set.insert(flags::CAN_SEND_FAILED_COMMAND_TO_LOCAL_AGENT);
+            context
+                .set
+                .insert(flags::CAN_SEND_FAILED_COMMAND_TO_LOCAL_AGENT);
         }
 
         if self.current_repo_path.is_some() {

@@ -257,6 +257,7 @@ pub struct AgentInputFooter {
     /// — in place of Warp's automatic-approval toggle. Clicking it opens the
     /// agent's `/mode` choices.
     acp_mode_button: ViewHandle<ActionButton>,
+    acp_context_window_button: ViewHandle<ActionButton>,
     /// The goal the local agent keeps working toward, shown while one is
     /// set. Clicking it pauses or resumes the goal where the agent allows.
     acp_goal_button: ViewHandle<ActionButton>,
@@ -482,25 +483,39 @@ impl AgentInputFooter {
                 })
         });
 
-        let acp_model_button = ctx.add_typed_action_view(|_ctx| {
+        let acp_model_button = ctx.add_typed_action_view(|_| {
             ActionButton::new("", AgentInputButtonTheme)
+                .with_foreground_ansi_color(AnsiColorIdentifier::Green)
                 .with_icon(Icon::ClaudeLogo)
                 .with_tooltip("Choose the agent's model")
-                .with_size(button_size)
+                .with_size(ButtonSize::UDIPromptChip)
+                .with_menu(true)
+                .with_max_label_width(200.)
                 .with_tooltip_alignment(TooltipAlignment::Left)
                 .on_click(|ctx| {
                     ctx.dispatch_typed_action(AgentInputFooterAction::OpenAgentModelPicker);
                 })
         });
-        let acp_mode_button = ctx.add_typed_action_view(|_ctx| {
+        let acp_mode_button = ctx.add_typed_action_view(|_| {
             ActionButton::new("", AgentInputButtonTheme)
+                .with_foreground_ansi_color(AnsiColorIdentifier::Yellow)
                 .with_icon(Icon::FastForward)
                 .with_tooltip("Choose when the agent asks for permission (shift+tab to cycle)")
-                .with_size(button_size)
+                .with_size(ButtonSize::UDIPromptChip)
+                .with_menu(true)
+                .with_max_label_width(180.)
                 .with_tooltip_alignment(TooltipAlignment::Left)
                 .on_click(|ctx| {
                     ctx.dispatch_typed_action(AgentInputFooterAction::OpenAgentModePicker);
                 })
+        });
+        let acp_context_window_button = ctx.add_typed_action_view(|_| {
+            ActionButton::new("", AgentInputButtonTheme)
+                .with_foreground_ansi_color(AnsiColorIdentifier::White)
+                .with_icon(Icon::ContextRemaining100)
+                .with_tooltip("Context remaining")
+                .with_size(ButtonSize::UDIPromptChip)
+                .with_tooltip_alignment(TooltipAlignment::Left)
         });
         let acp_goal_button = ctx.add_typed_action_view(|_ctx| {
             ActionButton::new("", AgentInputButtonTheme)
@@ -515,8 +530,7 @@ impl AgentInputFooter {
         ctx.subscribe_to_model(
             &crate::ai::acp_sessions::AcpSessions::handle(ctx),
             |me, _, event, ctx| {
-                let crate::ai::acp_sessions::AcpSessionsEvent::Changed { conversation_id } =
-                    event;
+                let crate::ai::acp_sessions::AcpSessionsEvent::Changed { conversation_id } = event;
                 if me.active_acp_conversation(ctx) == Some(*conversation_id) {
                     me.update_acp_model_button(ctx);
                     me.update_context_window_button(ctx);
@@ -1047,6 +1061,7 @@ impl AgentInputFooter {
             handoff_to_cloud_button,
             acp_model_button,
             acp_mode_button,
+            acp_context_window_button,
             acp_goal_button,
             #[cfg(feature = "voice_input")]
             cli_voice_input_lifecycle: VoiceInputLifecycle::default(),
@@ -2289,8 +2304,9 @@ impl AgentInputFooter {
         let Some(conversation_id) = self.active_acp_conversation(ctx) else {
             return;
         };
-        let Some(session) =
-            crate::ai::acp_sessions::AcpSessions::as_ref(ctx).get(&conversation_id).cloned()
+        let Some(session) = crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
+            .get(&conversation_id)
+            .cloned()
         else {
             return;
         };
@@ -2305,10 +2321,20 @@ impl AgentInputFooter {
             .goal()
             .map(|goal| goal_chip_text(goal, session.can_toggle_goal()));
         self.acp_model_button.update(ctx, |button, ctx| {
+            button.set_tooltip(
+                Some(format!("Model: {label}\nClick to change (/model)")),
+                ctx,
+            );
             button.set_label(label, ctx);
             button.set_icon(Some(icon), ctx);
         });
         self.acp_mode_button.update(ctx, |button, ctx| {
+            button.set_tooltip(
+                Some(format!(
+                    "Permissions: {mode}\nClick to change (/mode); Shift+Tab to cycle"
+                )),
+                ctx,
+            );
             button.set_label(mode, ctx);
         });
         if let Some((label, tooltip)) = goal {
@@ -2326,8 +2352,9 @@ impl AgentInputFooter {
             if let Some(usage) = self.acp_context_window_usage(ctx) {
                 let icon = icon_for_context_window_usage(usage);
                 let remaining_pct = ((1.0 - usage) * 100.0).round() as i32;
-                self.context_window_button.update(ctx, |button, ctx| {
+                self.acp_context_window_button.update(ctx, |button, ctx| {
                     button.set_icon(Some(icon), ctx);
+                    button.set_label(format!("{remaining_pct}% left"), ctx);
                     button.set_tooltip(Some(format!("{remaining_pct}% context remaining")), ctx);
                 });
             }
@@ -2496,7 +2523,7 @@ impl AgentInputFooter {
                 AgentToolbarItemKind::ContextWindowUsage => {
                     return self
                         .acp_context_window_usage(app)
-                        .map(|_| ChildView::new(&self.context_window_button).finish());
+                        .map(|_| ChildView::new(&self.acp_context_window_button).finish());
                 }
                 AgentToolbarItemKind::FastForwardToggle => {
                     return self
@@ -3077,7 +3104,9 @@ impl TypedActionView for AgentInputFooter {
             }
             AgentInputFooterAction::ToggleAgentGoal => {
                 if let Some(session) = self.active_acp_conversation(ctx).and_then(|id| {
-                    crate::ai::acp_sessions::AcpSessions::as_ref(ctx).get(&id).cloned()
+                    crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
+                        .get(&id)
+                        .cloned()
                 }) {
                     session.update(ctx, |session, ctx| session.toggle_goal(ctx));
                 }

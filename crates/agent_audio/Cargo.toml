@@ -1,0 +1,10 @@
+[package]
+name = "agent_audio"
+edition = "2024"
+authors.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+rodio = { version = "0.23.0", default-features = false, features = ["playback", "symphonia-all"] }

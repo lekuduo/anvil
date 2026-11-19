@@ -55,6 +55,7 @@ use crate::util::openable_file_type::{
     EditorLayout, is_markdown_file, resolve_file_target_with_editor_choice,
 };
 use crate::workspace::WorkspaceAction;
+use crate::workspace::view::saved_replies_list::SavedRepliesList;
 use crate::workspace::view::conversation_list::view::{
     ConversationListView, Event as ConversationListViewEvent,
 };
@@ -75,6 +76,7 @@ struct MouseStateHandles {
     conversation_list_view_button: MouseStateHandle,
     global_search_button: MouseStateHandle,
     warp_drive_button: MouseStateHandle,
+    saved_replies_button: MouseStateHandle,
     sign_in_button: MouseStateHandle,
 }
 
@@ -84,6 +86,7 @@ pub enum LeftPanelAction {
     GlobalSearch { entry_focus: GlobalSearchEntryFocus },
     WarpDrive,
     ConversationListView,
+    SavedReplies,
     SignIn,
 }
 
@@ -117,6 +120,7 @@ impl ToolPanelView {
                 // says the same thing without blocking the way back.
                 ToolPanelAvailability::Available
             }
+            ToolPanelView::SavedReplies => ToolPanelAvailability::Available,
         }
     }
 }
@@ -147,6 +151,7 @@ pub enum ToolPanelView {
     GlobalSearch { entry_focus: GlobalSearchEntryFocus },
     WarpDrive,
     ConversationListView,
+    SavedReplies,
 }
 
 /// Encapsulates the active view state to enforce that all mutations go through
@@ -214,6 +219,7 @@ pub struct LeftPanelView {
     close_button_mouse_state: MouseStateHandle,
     warp_drive_view: ViewHandle<DrivePanel>,
     conversation_list_view: ViewHandle<ConversationListView>,
+    saved_replies_list: ViewHandle<SavedRepliesList>,
     active_view: active_view_state::ActiveViewState,
     toolbelt_buttons: Vec<ToolbeltButtonConfig>,
     active_pane_group: Option<WeakViewHandle<PaneGroup>>,
@@ -270,8 +276,10 @@ impl LeftPanelView {
                 ToolPanelAvailability::RequiresAi,
             )
             | (
-                ToolPanelView::ProjectExplorer | ToolPanelView::GlobalSearch { .. },
-                ToolPanelAvailability::RequiresAccount,
+                ToolPanelView::ProjectExplorer
+                | ToolPanelView::GlobalSearch { .. }
+                | ToolPanelView::SavedReplies,
+                ToolPanelAvailability::RequiresAccount | ToolPanelAvailability::RequiresAi,
             )
             | (_, ToolPanelAvailability::Available) => {
                 debug_assert!(false, "unexpected locked tool-panel state");
@@ -349,6 +357,7 @@ impl LeftPanelView {
         };
         let warp_drive_view = ctx.add_typed_action_view(DrivePanel::new);
         let conversation_list_view = ctx.add_typed_action_view(ConversationListView::new);
+        let saved_replies_list = ctx.add_typed_action_view(SavedRepliesList::new);
 
         ctx.subscribe_to_view(&warp_drive_view, |_me, _, event, ctx| {
             ctx.emit(LeftPanelEvent::WarpDrive(event.clone()));
@@ -464,6 +473,7 @@ impl LeftPanelView {
             close_button_mouse_state: Default::default(),
             warp_drive_view,
             conversation_list_view,
+            saved_replies_list,
             active_view: active_view_state::new(active_view),
             toolbelt_buttons,
             active_pane_group: None,
@@ -606,6 +616,15 @@ impl LeftPanelView {
                     tooltip_keybinding_names,
                 }
             }
+            ToolPanelView::SavedReplies => ToolbeltButtonConfig {
+                icon: Icon::Bookmark,
+                active_icon: Some(Icon::BookmarkFilled),
+                tooltip_text: "Saved replies".to_string(),
+                action: LeftPanelAction::SavedReplies,
+                render_with_active_state: false,
+                tooltip_keybinding: None,
+                tooltip_keybinding_names: Vec::new(),
+            },
         }
     }
 
@@ -719,7 +738,27 @@ impl LeftPanelView {
         view: ToolPanelView,
         ctx: &mut ViewContext<Self>,
     ) {
-        active_view_state::set(self, view, ctx);
+        // A tab saved while it was available, such as Warp Drive before signing out, is not
+        // brought back once it no longer is.
+        let is_available = self.toolbelt_buttons.iter().any(|button| {
+            matches!(
+                (&button.action, view),
+                (LeftPanelAction::ProjectExplorer, ToolPanelView::ProjectExplorer)
+                    | (
+                        LeftPanelAction::GlobalSearch { .. },
+                        ToolPanelView::GlobalSearch { .. }
+                    )
+                    | (LeftPanelAction::WarpDrive, ToolPanelView::WarpDrive)
+                    | (
+                        LeftPanelAction::ConversationListView,
+                        ToolPanelView::ConversationListView
+                    )
+                    | (LeftPanelAction::SavedReplies, ToolPanelView::SavedReplies)
+            )
+        });
+        if is_available {
+            active_view_state::set(self, view, ctx);
+        }
     }
 
     /// Updates the active pane group ID so we filter events correctly.
@@ -870,6 +909,7 @@ impl LeftPanelView {
                     view.on_left_panel_focused(ctx);
                 });
             }
+            ToolPanelView::SavedReplies => ctx.focus(&self.saved_replies_list),
         }
     }
 
@@ -1036,6 +1076,9 @@ impl LeftPanelView {
                 LeftPanelAction::ConversationListView => {
                     self.active_view.get() == ToolPanelView::ConversationListView
                 }
+                LeftPanelAction::SavedReplies => {
+                    self.active_view.get() == ToolPanelView::SavedReplies
+                }
                 LeftPanelAction::SignIn => false,
             };
         }
@@ -1182,10 +1225,18 @@ impl LeftPanelView {
                     send_telemetry_from_ctx!(TelemetryEvent::ConversationListViewOpened, ctx);
                 }
             }
+            LeftPanelAction::SavedReplies => {
+                active_view_state::set(self, ToolPanelView::SavedReplies, ctx);
+            }
             LeftPanelAction::SignIn => {
                 ctx.emit(LeftPanelEvent::SignInRequested);
             }
         }
+    }
+
+    /// Redraws the saved replies list after a reply was saved or unsaved.
+    pub fn refresh_saved_replies(&self, ctx: &mut ViewContext<Self>) {
+        self.saved_replies_list.update(ctx, |_, ctx| ctx.notify());
     }
 
     pub fn on_left_panel_visibility_changed(&self, is_now_open: bool, ctx: &mut ViewContext<Self>) {
@@ -1290,6 +1341,7 @@ impl View for LeftPanelView {
                 }
                 ToolPanelView::WarpDrive => ctx.focus(&self.warp_drive_view),
                 ToolPanelView::ConversationListView => ctx.focus(&self.conversation_list_view),
+                ToolPanelView::SavedReplies => ctx.focus(&self.saved_replies_list),
             }
         }
     }
@@ -1304,6 +1356,7 @@ impl View for LeftPanelView {
                 .clone(),
             self.mouse_state_handles.global_search_button.clone(),
             self.mouse_state_handles.warp_drive_button.clone(),
+            self.mouse_state_handles.saved_replies_button.clone(),
         ];
 
         // If there is only one button in the toolbelt row,
@@ -1366,6 +1419,10 @@ impl View for LeftPanelView {
                 .finish(),
                 ToolPanelView::ConversationListView => {
                     Shrinkable::new(1.0, ChildView::new(&self.conversation_list_view).finish())
+                        .finish()
+                }
+                ToolPanelView::SavedReplies => {
+                    Shrinkable::new(1.0, ChildView::new(&self.saved_replies_list).finish())
                         .finish()
                 }
             }

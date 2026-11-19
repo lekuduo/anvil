@@ -128,7 +128,7 @@ impl Input {
             .prompt_render_helper
             .render_universal_developer_input_prompt(&model, appearance, app);
 
-        column.add_child(prompt_elements);
+        column.add_child(self.with_local_agent_button_after_prompt(prompt_elements, app));
 
         let terminal_spacing = TerminalSettings::as_ref(app)
             .terminal_input_spacing(appearance.line_height_ratio(), app);

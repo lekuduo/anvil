@@ -7,19 +7,22 @@
 //!
 //! Everything shown comes from the arguments of the call that started the
 //! subagent, where the ACP bridge folds the subagent's work in as it arrives.
+#[path = "subagent_timing.rs"]
+mod timing;
+
+use std::ops::Range;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use acp_bridge::SUBAGENT_PROGRESS_KEY;
 use pathfinder_color::ColorU;
 use serde::Deserialize;
-use warp_core::ui::appearance::Appearance;
 use warp_core::ui::Icon;
+use warp_core::ui::appearance::Appearance;
 use warp_core::ui::theme::color::internal_colors;
 use warp_core::ui::theme::{AnsiColorIdentifier, Fill, WarpTheme};
 use warpui::elements::{
-    Align, Clipped, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Empty,
-    Expanded, Flex, Hoverable, MainAxisSize, MouseStateHandle, ParentElement, Radius,
-    Shrinkable, Text,
+    Align, Clipped, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, Empty, Expanded,
+    Flex, Hoverable, MainAxisSize, MouseStateHandle, ParentElement, Radius, Shrinkable, Text,
 };
 use warpui::platform::Cursor;
 use warpui::{AppContext, Element, SingletonEntity};
@@ -27,9 +30,9 @@ use warpui::{AppContext, Element, SingletonEntity};
 use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::blocklist::action_model::AIActionStatus;
 use crate::ai::subagent_transcripts::TranscriptUsage;
-use crate::workspace::WorkspaceAction;
 use crate::ui_components::blended_colors;
 use crate::view_components::compactible_action_button::render_expansion_icon;
+use crate::workspace::WorkspaceAction;
 
 const PANEL_RADIUS: f32 = 10.;
 const PANEL_PADDING: f32 = 12.;
@@ -159,7 +162,7 @@ const PRICES: [(&str, [f64; 4]); 14] = [
 /// output, plus everything it has written in output across the run, plus its cached input.
 /// Codex reports its tokens as totals per run rather than per request, so this is nearer than
 /// summing every request, whose input would count its cache again.
-fn codex_request_cost(
+pub(crate) fn codex_request_cost(
     model: Option<&str>,
     last: Option<[f64; 4]>,
     total_output: f64,
@@ -233,8 +236,12 @@ impl SubagentProgress {
                 .map(|step| SubagentStep {
                     tool: step.tool.clone(),
                     title: step.title.clone(),
-                    status: if step.finished_at_ms.is_some() { "completed" } else { "in_progress" }
-                        .to_owned(),
+                    status: if step.finished_at_ms.is_some() {
+                        "completed"
+                    } else {
+                        "in_progress"
+                    }
+                    .to_owned(),
                     started_at_ms: step.started_at_ms,
                     finished_at_ms: step.finished_at_ms,
                 })
@@ -258,7 +265,10 @@ impl SubagentProgress {
     pub(crate) fn has_summary(&self) -> bool {
         self.summary.is_some()
             || self.finished_at_ms.is_some()
-            || self.transcript_usage.as_ref().is_some_and(|usage| usage.is_finished)
+            || self
+                .transcript_usage
+                .as_ref()
+                .is_some_and(|usage| usage.is_finished)
     }
 
     /// How long the subagent ran, as the agent reported it.
@@ -275,26 +285,82 @@ impl SubagentProgress {
         if let Some(duration) = self.reported_duration() {
             return Some(duration);
         }
-        if self.started_at_ms == 0 {
-            return None;
-        }
-        if let Some(usage) = self.transcript_usage.as_ref().filter(|usage| usage.is_finished)
-            && let Some(last_activity_ms) = usage.last_activity_ms
-        {
-            return Some(Duration::from_millis(last_activity_ms.saturating_sub(self.started_at_ms)));
-        }
-        if let Some(finished_at_ms) = self.finished_at_ms {
-            return Some(Duration::from_millis(finished_at_ms.saturating_sub(self.started_at_ms)));
-        }
-        let end = match state {
-            SubagentState::Running => now_ms(),
-            SubagentState::Succeeded | SubagentState::Failed | SubagentState::Interrupted => self
-                .steps
-                .iter()
-                .filter_map(|step| step.finished_at_ms)
-                .max()?,
+        let span = self.time_span(state)?;
+        Some(Duration::from_millis(span.end.saturating_sub(span.start)))
+    }
+
+    fn time_span(&self, state: SubagentState) -> Option<Range<u64>> {
+        let start = self
+            .transcript_usage
+            .as_ref()
+            .and_then(|usage| usage.started_at_ms)
+            .or_else(|| (self.started_at_ms > 0).then_some(self.started_at_ms))?;
+        let recorded_end = self
+            .transcript_usage
+            .as_ref()
+            .filter(|usage| usage.is_finished)
+            .and_then(|usage| usage.finished_at_ms.or(usage.last_activity_ms))
+            .or(self.finished_at_ms);
+        let end = if let Some(duration) = self.reported_duration() {
+            start.saturating_add(duration.as_millis() as u64)
+        } else if let Some(end) = recorded_end {
+            end
+        } else {
+            match state {
+                SubagentState::Running => now_ms(),
+                SubagentState::Succeeded | SubagentState::Failed | SubagentState::Interrupted => {
+                    self.steps
+                        .iter()
+                        .filter_map(|step| step.finished_at_ms)
+                        .max()?
+                }
+            }
         };
-        Some(Duration::from_millis(end.saturating_sub(self.started_at_ms)))
+        Some(start..end.max(start))
+    }
+
+    fn timeline_steps(&self, state: SubagentState, span: &Range<u64>) -> Vec<SubagentStep> {
+        let spans: Vec<_> = self
+            .steps
+            .iter()
+            .map(|step| step.started_at_ms..step.finished_at_ms.unwrap_or(span.end))
+            .collect();
+        let spans = timing::step_spans(&spans, span.start);
+        let previous_end = spans
+            .iter()
+            .map(|step| step.end)
+            .max()
+            .unwrap_or(span.start);
+        let mut result: Vec<_> = self
+            .steps
+            .iter()
+            .zip(spans)
+            .map(|(step, span)| {
+                let mut step = step.clone();
+                step.started_at_ms = span.start;
+                step
+            })
+            .collect();
+
+        if previous_end < span.end && self.steps.iter().all(|step| step.finished_at_ms.is_some()) {
+            let running = state == SubagentState::Running;
+            let (tool, title, status) = match state {
+                SubagentState::Running => {
+                    ("think", "Thinking / preparing next step", "in_progress")
+                }
+                SubagentState::Succeeded => ("reply", "Final response", "completed"),
+                SubagentState::Failed => ("error", "Agent failed", "failed"),
+                SubagentState::Interrupted => ("stop", "Agent stopped", "cancelled"),
+            };
+            result.push(SubagentStep {
+                tool: tool.to_owned(),
+                title: title.to_owned(),
+                status: status.to_owned(),
+                started_at_ms: previous_end,
+                finished_at_ms: (!running).then_some(span.end),
+            });
+        }
+        result
     }
 
     pub(crate) fn description(&self) -> &str {
@@ -315,7 +381,11 @@ impl SubagentProgress {
     /// The tokens in the subagent's context: as the agent reported them once it finished, or
     /// as its transcript records them while it runs in the background.
     pub(crate) fn tokens(&self) -> Option<u64> {
-        if let Some(tokens) = self.summary.as_ref().and_then(|summary| summary.total_tokens) {
+        if let Some(tokens) = self
+            .summary
+            .as_ref()
+            .and_then(|summary| summary.total_tokens)
+        {
             return Some(tokens as u64);
         }
         let usage = self.transcript_usage.as_ref()?;
@@ -324,7 +394,11 @@ impl SubagentProgress {
 
     /// What the subagent cost at list prices: an estimate from its reported tokens.
     pub(crate) fn estimated_cost(&self) -> Option<f64> {
-        if let Some(usage) = self.transcript_usage.as_ref().filter(|usage| usage.cost > 0.) {
+        if let Some(usage) = self
+            .transcript_usage
+            .as_ref()
+            .filter(|usage| usage.cost > 0.)
+        {
             return Some(usage.cost);
         }
         // Codex records its tokens but is not priced here, so its cost is worked out here too.
@@ -351,16 +425,25 @@ impl SubagentProgress {
 
     /// How full the subagent's context window got, as a percentage.
     pub(crate) fn context_percent(&self) -> Option<u32> {
-        let reported = self.summary.as_ref().and_then(|summary| summary.usage.as_ref());
+        let reported = self
+            .summary
+            .as_ref()
+            .and_then(|summary| summary.usage.as_ref());
         let context = match (reported, &self.transcript_usage) {
             (Some(usage), _) => {
-                usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens
+                usage.input_tokens
+                    + usage.cache_read_input_tokens
+                    + usage.cache_creation_input_tokens
             }
             (None, Some(usage)) if usage.context_tokens > 0 => usage.context_tokens as f64,
             _ => return None,
         };
         let model = self.model()?.to_lowercase();
-        let window = match self.transcript_usage.as_ref().and_then(|usage| usage.context_window) {
+        let window = match self
+            .transcript_usage
+            .as_ref()
+            .and_then(|usage| usage.context_window)
+        {
             Some(window) => window as f64,
             None if model.contains("haiku-4") || model.contains("claude-3") => 200_000.,
             None => 1_000_000.,
@@ -383,7 +466,9 @@ impl SubagentProgress {
             };
             let version: Vec<&str> = lower[start + family.len()..]
                 .split('-')
-                .filter(|part| !part.is_empty() && part.len() <= 2 && part.chars().all(|c| c.is_ascii_digit()))
+                .filter(|part| {
+                    !part.is_empty() && part.len() <= 2 && part.chars().all(|c| c.is_ascii_digit())
+                })
                 .take(2)
                 .collect();
             let mut name = family[..1].to_uppercase() + &family[1..];
@@ -409,7 +494,10 @@ impl SubagentProgress {
         self.summary
             .as_ref()
             .and_then(|summary| summary.resolved_model.as_deref())
-            .or(self.transcript_usage.as_ref().and_then(|usage| usage.model.as_deref()))
+            .or(self
+                .transcript_usage
+                .as_ref()
+                .and_then(|usage| usage.model.as_deref()))
             .or(self.launched_model.as_deref())
             .or(self.model.as_deref())
     }
@@ -441,9 +529,7 @@ impl SubagentState {
             _ if is_agent_working => Self::Running,
             // A subagent whose steps all finished got to the end, even when the agent's
             // report on it never came, as with one run in the background.
-            _ if progress.step_count() > 0 && progress.current_tool().is_none() => {
-                Self::Succeeded
-            }
+            _ if progress.step_count() > 0 && progress.current_tool().is_none() => Self::Succeeded,
             _ => Self::Interrupted,
         }
     }
@@ -465,11 +551,19 @@ impl GroupMember {
                     .as_secs_f32();
                 match self.usual_duration {
                     Some(usual) => (elapsed / usual.as_secs_f32().max(1.)).min(OVERDUE_PROGRESS),
-                    None => (1. - 1. / (1. + elapsed / UNKNOWN_DURATION_SCALE)).min(OVERDUE_PROGRESS),
+                    None => {
+                        (1. - 1. / (1. + elapsed / UNKNOWN_DURATION_SCALE)).min(OVERDUE_PROGRESS)
+                    }
                 }
             }
         }
     }
+}
+
+pub(crate) fn group_elapsed<'a>(
+    members: impl Iterator<Item = &'a GroupMember>,
+) -> Option<Duration> {
+    timing::group_elapsed(members.filter_map(|member| member.progress.time_span(member.state)))
 }
 
 /// Draws the subagent at `index` of `group`, as its slice of the panel the group shares.
@@ -479,7 +573,7 @@ impl GroupMember {
 pub(crate) fn render_subagent_segment(
     group: &[GroupMember],
     index: usize,
-    conversation_id: Option<AIConversationId>,
+    target: Option<(AIConversationId, String)>,
     mouse_state: MouseStateHandle,
     app: &AppContext,
 ) -> Box<dyn Element> {
@@ -497,7 +591,7 @@ pub(crate) fn render_subagent_segment(
                 .finish(),
         );
     }
-    column.add_child(render_member_row(member, index, conversation_id, mouse_state, app));
+    column.add_child(render_member_row(member, index, target, mouse_state, app));
 
     let radius = Radius::Pixels(PANEL_RADIUS);
     let corners = match (is_first, is_last) {
@@ -531,8 +625,7 @@ fn render_group_header(group: &[GroupMember], app: &AppContext) -> Box<dyn Eleme
         .filter(|member| member.state == SubagentState::Failed)
         .count();
     let finished = group.len() - running;
-    let share =
-        group.iter().map(GroupMember::share_done).sum::<f32>() / group.len().max(1) as f32;
+    let share = group.iter().map(GroupMember::share_done).sum::<f32>() / group.len().max(1) as f32;
     let group_state = if running > 0 {
         SubagentState::Running
     } else if failed > 0 {
@@ -545,11 +638,7 @@ fn render_group_header(group: &[GroupMember], app: &AppContext) -> Box<dyn Eleme
     } else {
         SubagentState::Interrupted
     };
-    let elapsed = group
-        .iter()
-        .filter_map(|member| member.progress.elapsed(member.state))
-        .max()
-        .unwrap_or_default();
+    let elapsed = group_elapsed(group.iter()).unwrap_or_default();
 
     let mut counts = Vec::new();
     if running > 0 {
@@ -682,7 +771,11 @@ fn render_progress_track(
         .with_cross_axis_alignment(CrossAxisAlignment::Center)
         .with_child(texture(share, dither(TEXTURE_LENGTH, seed), filled))
         .with_child(capsule)
-        .with_child(texture(1. - share, sparse_dots(TEXTURE_LENGTH, seed), remaining))
+        .with_child(texture(
+            1. - share,
+            sparse_dots(TEXTURE_LENGTH, seed),
+            remaining,
+        ))
         .finish();
 
     Container::new(row)
@@ -696,7 +789,7 @@ fn render_progress_track(
 fn render_member_row(
     member: &GroupMember,
     index: usize,
-    conversation_id: Option<AIConversationId>,
+    target: Option<(AIConversationId, String)>,
     mouse_state: MouseStateHandle,
     app: &AppContext,
 ) -> Box<dyn Element> {
@@ -888,8 +981,11 @@ fn render_member_row(
             .finish()
     })
     .on_click(move |ctx, _, _| {
-        if let Some(conversation_id) = conversation_id {
-            ctx.dispatch_typed_action(WorkspaceAction::ShowSubagents(conversation_id));
+        if let Some((conversation_id, action_id)) = &target {
+            ctx.dispatch_typed_action(WorkspaceAction::ShowSubagents {
+                conversation_id: *conversation_id,
+                action_id: action_id.clone(),
+            });
         }
     })
     .with_cursor(Cursor::PointingHand)
@@ -927,24 +1023,25 @@ pub(crate) fn render_details(
         );
     }
 
-    let span_start = progress.started_at_ms;
-    let span_end = progress
-        .steps
-        .iter()
-        .filter_map(|step| step.finished_at_ms)
-        .chain(
-            (state == SubagentState::Running).then(now_ms),
-        )
-        .chain(
-            progress
-                .reported_duration()
-                .map(|duration| span_start + duration.as_millis() as u64),
-        )
-        .max()
-        .unwrap_or(span_start)
-        .max(span_start + 1);
-    for step in &progress.steps {
-        column.add_child(render_timeline_step(step, state, span_start, span_end, app));
+    let span = progress.time_span(state).unwrap_or_else(|| {
+        let start = progress
+            .steps
+            .first()
+            .map(|step| step.started_at_ms)
+            .unwrap_or_default();
+        let end = progress
+            .steps
+            .iter()
+            .filter_map(|step| step.finished_at_ms)
+            .max()
+            .unwrap_or(start);
+        start..end
+    });
+    let span_end = span.end.max(span.start.saturating_add(1));
+    for step in progress.timeline_steps(state, &span) {
+        column.add_child(render_timeline_step(
+            &step, state, span.start, span_end, app,
+        ));
     }
 
     if state == SubagentState::Running && !progress.activity.is_empty() {
@@ -990,11 +1087,13 @@ fn render_timeline_step(
         _ if is_open && state == SubagentState::Running => accent(theme),
         _ => blended_colors::text_disabled(theme, surface),
     };
-    let finished = step.finished_at_ms.unwrap_or(if is_open && state == SubagentState::Running {
-        now_ms()
-    } else {
-        step.started_at_ms
-    });
+    let finished = step
+        .finished_at_ms
+        .unwrap_or(if is_open && state == SubagentState::Running {
+            now_ms()
+        } else {
+            step.started_at_ms
+        });
     let span = (span_end - span_start) as f32;
     let offset = step.started_at_ms.saturating_sub(span_start) as f32 / span;
     let width = (finished.saturating_sub(step.started_at_ms) as f32 / span).max(0.02);
@@ -1021,23 +1120,31 @@ fn render_timeline_step(
         .with_child(spacer(1. - offset - width))
         .finish();
 
-    let duration = step
-        .finished_at_ms
-        .map(|end| format_seconds(Duration::from_millis(end.saturating_sub(step.started_at_ms))))
-        .unwrap_or_default();
+    let duration = if step.finished_at_ms.is_some() || (is_open && state == SubagentState::Running)
+    {
+        format_seconds(Duration::from_millis(
+            finished.saturating_sub(step.started_at_ms),
+        ))
+    } else {
+        "—".to_owned()
+    };
 
     let row = Flex::row()
         .with_main_axis_size(MainAxisSize::Max)
         .with_cross_axis_alignment(CrossAxisAlignment::Center)
         .with_child(
             ConstrainedBox::new(
-                Text::new_inline(step.tool.clone(), appearance.monospace_font_family(), font_size)
-                    .with_color(if is_open && state == SubagentState::Running {
-                        accent(theme)
-                    } else {
-                        blended_colors::text_sub(theme, surface)
-                    })
-                    .finish(),
+                Text::new_inline(
+                    step.tool.clone(),
+                    appearance.monospace_font_family(),
+                    font_size,
+                )
+                .with_color(if is_open && state == SubagentState::Running {
+                    accent(theme)
+                } else {
+                    blended_colors::text_sub(theme, surface)
+                })
+                .finish(),
             )
             .with_width(TIMELINE_TOOL_WIDTH)
             .finish(),
@@ -1116,9 +1223,13 @@ fn sparse_dots(length: usize, seed: u64) -> String {
 }
 
 fn pseudo_random(length: usize, seed: u64) -> impl Iterator<Item = u64> {
-    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let mut state = seed
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     (0..length).map(move |_| {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         state >> 33
     })
 }
@@ -1179,7 +1290,12 @@ fn format_clock(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     match seconds {
         0..3600 => format!("{}:{:02}", seconds / 60, seconds % 60),
-        _ => format!("{}:{:02}:{:02}", seconds / 3600, seconds % 3600 / 60, seconds % 60),
+        _ => format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds % 3600 / 60,
+            seconds % 60
+        ),
     }
 }
 

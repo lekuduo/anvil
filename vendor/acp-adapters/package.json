@@ -4,7 +4,7 @@
   "private": true,
   "description": "Adapters that make Claude Code and Codex speak the Agent Client Protocol. Installed with --omit=optional: the per-platform agent binaries each adapter bundles are skipped, and the adapters are pointed at the agents already on the machine through CLAUDE_CODE_EXECUTABLE and CODEX_PATH.",
   "dependencies": {
-    "@agentclientprotocol/claude-agent-acp": "0.81.0",
-    "@agentclientprotocol/codex-acp": "1.12.0"
+    "@agentclientprotocol/claude-agent-acp": "0.108.0",
+    "@agentclientprotocol/codex-acp": "2.7.0"
   }
 }

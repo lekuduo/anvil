@@ -29,10 +29,9 @@ use warpui::{
     TypedActionView, UpdateView, View, ViewContext, ViewHandle,
 };
 
+use super::acp_tool_view::AcpToolView;
 use super::inline_action_icons::{self, icon_size};
-use super::subagent_card::{
-    GroupMember, SubagentProgress, SubagentState, render_subagent_segment,
-};
+use super::subagent_card::{GroupMember, SubagentProgress, SubagentState, render_subagent_segment};
 use crate::ai::agent::conversation::ConversationStatus;
 use crate::ai::agent::{
     AIAgentActionId, AIAgentActionResult, AIAgentActionResultType, AIAgentActionType,
@@ -357,6 +356,8 @@ pub struct RequestedCommandView {
     // and arguments are known. Separate states ensure request-tree paths start
     // at depth 0 and are not confused with response-tree paths.
     mcp_request: Option<McpRequest>,
+    acp_tool_view: Option<ViewHandle<AcpToolView>>,
+    acp_mcp_output: Option<serde_json::Value>,
     mcp_request_tree_state: JsonTreeState,
     mcp_response_tree_state: JsonTreeState,
     // Scroll state for the MCP JSON tree body, shared across renders to preserve scroll position.
@@ -382,6 +383,9 @@ pub struct RequestedCommandView {
     // The MCP tool name is kept separately from the formatted command text so
     // headers never need to parse a presentation label to recover identity.
     mcp_tool_name: Option<String>,
+    // The server a local agent named for its MCP call. Its servers are its own, not installed in
+    // Warp, so `mcp_server_id` can't name them.
+    agent_mcp_server: Option<String>,
 }
 
 impl RequestedCommandView {
@@ -559,12 +563,16 @@ impl RequestedCommandView {
             let conversation_id = client_ids.conversation_id;
             ctx.subscribe_to_model(
                 &BlocklistAIHistoryModel::handle(ctx),
-                move |_me, _, event, ctx| {
+                move |me, _, event, ctx| {
                     if let crate::ai::blocklist::BlocklistAIHistoryEvent::UpdatedConversationStatus {
                         conversation_id: event_conversation_id,
                         ..
                     } = event
                         && *event_conversation_id == conversation_id {
+                            if let Some(view) = &me.acp_tool_view {
+                                let working = me.block_model.status(ctx).is_streaming();
+                                view.update(ctx, |view, ctx| view.update_activity(working, ctx));
+                            }
                             ctx.notify();
                         }
                 },
@@ -630,6 +638,8 @@ impl RequestedCommandView {
             mcp_content_selection_handle: SelectionHandle::default(),
             mcp_content_selected_text: Arc::new(std::sync::RwLock::new(None)),
             mcp_request: None,
+            acp_tool_view: None,
+            acp_mcp_output: None,
             subagent_clock_scheduled: false,
             subagent_seen_running: false,
             subagent_duration_recorded: false,
@@ -641,6 +651,7 @@ impl RequestedCommandView {
             mcp_context_menu_anchor_id: None,
             mcp_server_id: None,
             mcp_tool_name: None,
+            agent_mcp_server: None,
         }
     }
 
@@ -1154,8 +1165,48 @@ impl RequestedCommandView {
     }
 
     /// Stores the structured MCP tool request data for JSON tree rendering.
-    pub(crate) fn update_mcp_request(&mut self, args: serde_json::Value) {
-        self.mcp_request = Some(McpRequest { args });
+    pub(crate) fn update_mcp_request(
+        &mut self,
+        args: serde_json::Value,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let local_agent = crate::ai::acp_sessions::AcpSessions::as_ref(ctx)
+            .contains(&self.client_ids.conversation_id)
+            || crate::ai::acp_session_store::is_recorded(&self.client_ids.conversation_id);
+        let mut visible_args = args;
+        if local_agent && let Some(call) = acp_bridge::tool::from_arguments(&visible_args) {
+            let input = call.raw_input.clone().unwrap_or(serde_json::Value::Null);
+            // An agent names its MCP tools by server and tool in one string, like
+            // `mcp__github__create_issue`; the header reads better with the two apart.
+            if let Some((server, tool)) = acp_bridge::tool::mcp_tool(&call) {
+                self.mcp_tool_name = Some(tool);
+                self.agent_mcp_server = Some(server);
+            }
+            if acp_bridge::tool::has_native_presentation(&call) {
+                let working = self.block_model.status(ctx).is_streaming();
+                match &self.acp_tool_view {
+                    Some(view) => view.update(ctx, |view, ctx| {
+                        view.update_activity(working, ctx);
+                        view.update(call, ctx);
+                    }),
+                    None => {
+                        self.acp_tool_view = Some(ctx.add_typed_action_view(|ctx| {
+                            AcpToolView::new(call, working, self.client_ids.conversation_id, ctx)
+                        }))
+                    }
+                }
+            } else {
+                self.acp_tool_view = None;
+                self.acp_mcp_output = call.raw_output.clone().or_else(|| {
+                    let text = acp_bridge::tool::result_text(&call);
+                    (!text.is_empty()).then(|| {
+                        serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text))
+                    })
+                });
+            }
+            visible_args = input;
+        }
+        self.mcp_request = Some(McpRequest { args: visible_args });
     }
 
     /// The progress of the subagent this call started, if it started one.
@@ -1199,10 +1250,10 @@ impl RequestedCommandView {
         for message in &output.messages {
             let member = match &message.message {
                 AIAgentOutputMessageType::Action(action) => match &action.action {
-                    AIAgentActionType::CallMCPTool { input, .. } => SubagentProgress::from_args(
-                        input,
-                    )
-                    .map(|progress| (action.id.clone(), progress)),
+                    AIAgentActionType::CallMCPTool { input, .. } => {
+                        SubagentProgress::from_args(input)
+                            .map(|progress| (action.id.clone(), progress))
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -1282,13 +1333,14 @@ impl RequestedCommandView {
         self.mcp_tool_name.clone().unwrap_or_default()
     }
 
-    /// Resolves the user-facing name of the MCP tool's originating server.
-    /// Returns `None` when the server id is absent (legacy/flat MCP call) or
-    /// the server can't be named (e.g. not installed). Non-panicking.
+    /// Resolves the user-facing name of the MCP tool's originating server: the installed server
+    /// its id names, else the server a local agent named for the call. Returns `None` when
+    /// neither is known (legacy/flat MCP call, or a server that isn't installed). Non-panicking.
     fn mcp_server_name(&self, app: &AppContext) -> Option<String> {
         self.mcp_server_id
             .as_ref()
             .and_then(|id| TemplatableMCPServerManager::get_mcp_name(id, app))
+            .or_else(|| self.agent_mcp_server.clone())
     }
 
     /// Builds the blocked/confirmation title for an MCP tool call, surfacing
@@ -1397,11 +1449,15 @@ impl RequestedCommandView {
                 // A local agent's tool is already running by the time its card
                 // appears — the agent runs it, not Warp — so the card names it
                 // rather than saying a command is still being written.
-                let is_agent_running_tool = matches!(self.action_type, RequestedActionViewType::McpTool)
-                    && self.block_model.conversation(app).is_some_and(|conversation| {
-                        crate::ai::acp_sessions::AcpSessions::as_ref(app)
-                            .contains(&conversation.id())
-                    });
+                let is_agent_running_tool =
+                    matches!(self.action_type, RequestedActionViewType::McpTool)
+                        && self
+                            .block_model
+                            .conversation(app)
+                            .is_some_and(|conversation| {
+                                crate::ai::acp_sessions::AcpSessions::as_ref(app)
+                                    .contains(&conversation.id())
+                            });
                 if self.block_model.status(app).is_streaming() && is_agent_running_tool {
                     title = format!("Running {}...", self.mcp_clean_tool_name()).into();
                     font_color_override = Some(blended_colors::text_disabled(
@@ -1735,7 +1791,9 @@ impl View for RequestedCommandView {
             let segment = render_subagent_segment(
                 &group,
                 index,
-                self.block_model.conversation(app).map(|conversation| conversation.id()),
+                self.block_model
+                    .conversation(app)
+                    .map(|conversation| (conversation.id(), self.action_id.to_string())),
                 self.header_mouse_state.clone(),
                 app,
             );
@@ -1748,6 +1806,14 @@ impl View for RequestedCommandView {
                 } else {
                     0.
                 })
+                .finish();
+        }
+
+        if let Some(view) = &self.acp_tool_view {
+            return Container::new(ChildView::new(view).finish())
+                .with_margin_left(CONTENT_HORIZONTAL_PADDING)
+                .with_margin_right(CONTENT_HORIZONTAL_PADDING)
+                .with_margin_bottom(CONTENT_ITEM_VERTICAL_MARGIN)
                 .finish();
         }
 
@@ -1903,18 +1969,23 @@ impl View for RequestedCommandView {
                 };
                 tree_column.add_child(request_section);
 
-                // Response section: present only when a finished result exists.
-                if let Some(AIAgentActionResultType::CallMCPTool(result)) = action_status
+                let response = action_status
                     .as_ref()
                     .and_then(|status| status.finished_result().map(|r| &r.result))
-                {
+                    .and_then(|result| match result {
+                        AIAgentActionResultType::CallMCPTool(result) => {
+                            Some(mcp_result_to_renderable(result))
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| self.acp_mcp_output.clone().map(McpRenderable::Tree));
+                if let Some(renderable) = response {
                     tree_column.add_child(
                         Container::new(Empty::new().finish())
                             .with_padding_top(8.)
                             .finish(),
                     );
 
-                    let renderable = mcp_result_to_renderable(result);
                     let response_element: Box<dyn Element> = match renderable {
                         McpRenderable::Tree(value) => {
                             let on_toggle_resp: Arc<ToggleFn> = Arc::new(|ctx, path, _depth| {
@@ -2068,6 +2139,11 @@ impl View for RequestedCommandView {
                         CallMCPToolResult::Cancelled => "Tool call was cancelled".to_string(),
                     };
                     format!("{command_text}\n\nResponse: {result_text}")
+                } else if let Some(output) = &self.acp_mcp_output {
+                    format!(
+                        "{command_text}\n\nResponse: {}",
+                        serde_json::to_string_pretty(output).unwrap_or_default()
+                    )
                 } else if self.is_header_expanded {
                     command_text.to_string()
                 } else {

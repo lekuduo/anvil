@@ -1720,7 +1720,7 @@ impl PaneGroup {
                         )
                 };
                 let (terminal_view, terminal_manager) = PaneGroup::create_session(
-                    startup_directory,
+                    startup_directory.clone(),
                     HashMap::new(),
                     uuid.0.as_slice(),
                     IsSharedSessionCreator::No,
@@ -1743,7 +1743,8 @@ impl PaneGroup {
                     terminal_view,
                     model_event_sender,
                     ctx,
-                );
+                )
+                .with_startup_directory(startup_directory.as_deref());
 
                 let terminal_pane_id = pane_data.terminal_pane_id();
                 let pane_id = terminal_pane_id.into();
@@ -3421,6 +3422,7 @@ impl PaneGroup {
         ctx: &mut ViewContext<Self>,
     ) -> (PaneData, InitialFocus) {
         let uuid = Uuid::new_v4();
+        let initial_directory = options.initial_directory.clone();
         let (view, terminal_manager) = PaneGroup::create_session(
             options.initial_directory,
             options.env_vars,
@@ -3443,7 +3445,8 @@ impl PaneGroup {
             view,
             model_event_sender,
             ctx,
-        );
+        )
+        .with_startup_directory(initial_directory.as_deref());
         let terminal_pane_id = pane_data.terminal_pane_id();
         let pane_id = terminal_pane_id.into();
         pane_contents.insert(pane_id, Box::new(pane_data));
@@ -6718,7 +6721,7 @@ impl PaneGroup {
 
         let view_bounds = Self::estimated_view_bounds(ctx);
         let (view, terminal_manager) = PaneGroup::create_session(
-            startup_directory,
+            startup_directory.clone(),
             env_vars,
             uuid.as_bytes(),
             is_shared_session_creator,
@@ -6740,7 +6743,8 @@ impl PaneGroup {
             view.clone(),
             self.model_event_sender.clone(),
             ctx,
-        );
+        )
+        .with_startup_directory(startup_directory.as_deref());
 
         (pane_data, view)
     }

@@ -7,7 +7,8 @@ use warpui::keymap::FixedBinding;
 use warpui::ui_components::button::Button;
 use warpui::ui_components::components::UiComponent;
 use warpui::{
-    AppContext, Element, Entity, TypedActionView, View, ViewContext, ViewHandle, WeakViewHandle,
+    AppContext, Element, Entity, FocusContext, TypedActionView, View, ViewContext, ViewHandle,
+    WeakViewHandle,
 };
 
 use super::numbered_button::{
@@ -84,6 +85,7 @@ pub type OnButtonClickFn = Box<dyn Fn(&mut ViewContext<NumberShortcutButtons>)>;
 pub struct NumberShortcutButtonsConfig {
     enable_keyboard_navigation: bool,
     enable_enter_to_activate: bool,
+    preserve_selection: bool,
     scroll_state: Option<ClippedScrollStateHandle>,
 }
 
@@ -94,6 +96,11 @@ impl NumberShortcutButtonsConfig {
 
     pub fn with_keyboard_navigation(mut self) -> Self {
         self.enable_keyboard_navigation = true;
+        self
+    }
+
+    pub fn with_persistent_selection(mut self) -> Self {
+        self.preserve_selection = true;
         self
     }
 
@@ -367,6 +374,13 @@ impl View for NumberShortcutButtons {
         .finish()
     }
 
+    fn on_focus(&mut self, focus: &FocusContext, ctx: &mut ViewContext<Self>) {
+        if focus.is_self_focused() && self.config.preserve_selection {
+            self.scroll_selected_button_into_view();
+            ctx.notify();
+        }
+    }
+
     fn keymap_context(&self, app: &AppContext) -> warpui::keymap::Context {
         let mut context = Self::default_keymap_context();
         if !self.button_builders.is_empty() && self.keyboard_shortcuts_enabled(app) {
@@ -390,7 +404,9 @@ impl TypedActionView for NumberShortcutButtons {
             NumberShortcutButtonsAction::RowHovered(index) => {
                 self.set_selected_button_index(*index)
             }
-            NumberShortcutButtonsAction::ListUnhovered => self.clear_selected_button_index(),
+            NumberShortcutButtonsAction::ListUnhovered => {
+                !self.config.preserve_selection && self.clear_selected_button_index()
+            }
             NumberShortcutButtonsAction::ButtonClicked(index) => {
                 let did_update = self.set_selected_button_index(*index);
                 self.activate_button_at(*index, ctx);
@@ -402,7 +418,8 @@ impl TypedActionView for NumberShortcutButtons {
                 } else {
                     let did_update = self.set_selected_button_index(*index);
                     self.activate_button_at(*index, ctx);
-                    self.clear_selected_button_index() || did_update
+                    (!self.config.preserve_selection && self.clear_selected_button_index())
+                        || did_update
                 }
             }
             NumberShortcutButtonsAction::ArrowUp => {

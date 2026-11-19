@@ -1,3 +1,8 @@
+#[cfg(not(target_family = "wasm"))]
+mod acp_audio_view;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) mod acp_terminal_view;
+pub(crate) mod acp_tool_view;
 pub(crate) mod ask_user_question_view;
 pub(super) mod aws_bedrock_credentials_error;
 pub(crate) mod code_diff_view;
@@ -14,8 +19,8 @@ pub(crate) mod requested_command;
 pub(crate) mod requested_command_attribution;
 pub(crate) mod run_agents_card_view;
 pub(super) mod search_codebase;
-pub(crate) mod subagent_card;
 pub(crate) mod search_results_common;
+pub(crate) mod subagent_card;
 pub(crate) mod suggested_unit_tests;
 pub(super) mod web_fetch;
 pub(super) mod web_search;

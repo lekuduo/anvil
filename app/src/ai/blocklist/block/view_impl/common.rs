@@ -814,17 +814,16 @@ pub(crate) fn exchange_crab_pick<V: View>(props: &WarpingProps<'_, V>, app: &App
 
 /// Which of the walk's frames the pill's crab is on.
 ///
-/// The status bar's tick rebuilds the view once a second while the agent works, and that
-/// rebuild is the only moment the frame number is re-read, so the walk is one step per
-/// second.
+/// The status bar's tick rebuilds the view four times a second while the agent works, and
+/// that rebuild is the only moment the frame number is re-read, so the crab steps a frame
+/// each time: the subagents panel's pace.
 fn status_crab_step() -> u8 {
-    // The status bar's tick rebuilds this view once a second while the agent works, which
-    // is the only moment the frame number is re-read, so the walk is one step per second.
-    let seconds = std::time::SystemTime::now()
+    let quarter_seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    ((seconds % 2) as u8) + 1
+        .as_millis()
+        / 250;
+    (quarter_seconds % 4) as u8
 }
 
 /// Render output text as shown in the "stopped" and "loading" status banners
@@ -1238,8 +1237,9 @@ where
         .finish()
 }
 
-pub struct TextSectionsProps<'a, V, A: 'static> {
-    pub model: &'a dyn AIBlockModel<View = V>,
+pub struct TextSectionsProps<'a, A: 'static> {
+    /// Whether the text being rendered was restored rather than streamed in this session.
+    pub is_restored: bool,
     pub starting_text_section_index: &'a mut usize,
     pub starting_code_section_index: &'a mut usize,
     pub starting_table_section_index: &'a mut usize,
@@ -1271,8 +1271,8 @@ pub struct TextSectionsProps<'a, V, A: 'static> {
     pub resolved_blocklist_image_sources: Option<&'a ResolvedBlocklistImageSources>,
 }
 
-pub fn render_text_sections<V: View, A: Action>(
-    props: TextSectionsProps<'_, V, A>,
+pub fn render_text_sections<A: Action>(
+    props: TextSectionsProps<'_, A>,
     app: &AppContext,
 ) -> Box<dyn Element> {
     let starting_text_section_index = *props.starting_text_section_index;
@@ -1355,7 +1355,7 @@ pub fn render_text_sections<V: View, A: Action>(
                     Some(formatted_text) => {
                         column.add_child(render_rich_text_output_text_section(
                             RichTextSectionProps {
-                                is_restored: props.model.is_restored(),
+                                is_restored: props.is_restored,
                                 formatted_text: formatted_text.formatted_text_arc(),
                                 text_color: props.text_color,
                                 is_ai_input_enabled: props.is_ai_input_enabled,

@@ -1,5 +1,6 @@
 use agent_client_protocol::schema::v1::{
-    Content, ContentChunk, PermissionOption, SessionUpdate, ToolCallUpdateFields, ToolKind,
+    Content, ContentChunk, PermissionOption, SessionUpdate, ToolCallContent, ToolCallUpdateFields,
+    ToolKind,
 };
 
 use super::*;
@@ -279,8 +280,15 @@ fn a_call_announced_before_its_arguments_still_carries_an_argument_set() {
     let Some(tool_call::Tool::CallMcpTool(mcp)) = added_tool_call(&actions[0]).tool else {
         panic!("expected an MCP tool call");
     };
-    let args = mcp.args.expect("an announced call must carry an argument set");
-    assert!(args.fields.is_empty());
+    let args = mcp
+        .args
+        .expect("an announced call must carry an argument set");
+    assert_eq!(
+        tool::from_arguments(&struct_to_json(&args))
+            .unwrap()
+            .raw_input,
+        None
+    );
 }
 
 #[test]
@@ -325,7 +333,7 @@ fn tool_input_is_carried_across_as_named_arguments() {
         panic!("expected an MCP tool call");
     };
     let args = mcp.args.expect("call carries arguments");
-    assert_eq!(args.fields.len(), 3);
+    assert_eq!(args.fields.len(), 4);
     assert!(matches!(
         args.fields["command"].kind,
         Some(prost_types::value::Kind::StringValue(ref text)) if text == "ls"
@@ -337,13 +345,9 @@ fn tool_input_is_carried_across_as_named_arguments() {
 }
 
 #[test]
-fn input_that_is_not_an_object_is_dropped_rather_than_reshaped() {
+fn non_object_input_is_preserved_in_presentation() {
     let mut translator = translator();
 
-    // Warp's arguments are named fields. A bare string has no field name to
-    // live under, and inventing one would misrepresent the call. Dropping it
-    // leaves the call with nothing to show, which is still an argument set:
-    // omitting the set entirely is what Warp rejects.
     let actions = translator.translate(&SessionUpdate::ToolCall(
         tool_call("call-1", "Terminal").raw_input(Some(serde_json::json!("just a string"))),
     ));
@@ -351,7 +355,12 @@ fn input_that_is_not_an_object_is_dropped_rather_than_reshaped() {
     let Some(tool_call::Tool::CallMcpTool(mcp)) = added_tool_call(&actions[0]).tool else {
         panic!("expected an MCP tool call");
     };
-    assert!(mcp.args.is_some_and(|args| args.fields.is_empty()));
+    assert_eq!(
+        tool::from_arguments(&struct_to_json(&mcp.args.unwrap()))
+            .unwrap()
+            .raw_input,
+        Some(serde_json::json!("just a string"))
+    );
 }
 
 #[test]
@@ -361,7 +370,7 @@ fn completion_produces_a_result_carrying_the_output() {
     translator.translate(&SessionUpdate::ToolCall(tool_call("call-1", "Terminal")));
     let actions = translator.translate(&finished("call-1", ToolCallStatus::Completed, "file.txt"));
 
-    let result = added_tool_result(&actions[0]);
+    let result = added_tool_result(actions.last().unwrap());
     assert_eq!(result.tool_call_id, "call-1");
     let Some(tool_call_result::Result::CallMcpTool(mcp)) = result.result else {
         panic!("expected an MCP tool result");
@@ -386,7 +395,8 @@ fn failure_produces_an_error_result_not_a_successful_one() {
         "command not found",
     ));
 
-    let Some(tool_call_result::Result::CallMcpTool(mcp)) = added_tool_result(&actions[0]).result
+    let Some(tool_call_result::Result::CallMcpTool(mcp)) =
+        added_tool_result(actions.last().unwrap()).result
     else {
         panic!("expected an MCP tool result");
     };
@@ -397,7 +407,7 @@ fn failure_produces_an_error_result_not_a_successful_one() {
 }
 
 #[test]
-fn progress_updates_render_nothing_until_the_call_finishes() {
+fn progress_updates_refresh_presentation_without_finishing_the_call() {
     let mut translator = translator();
 
     translator.translate(&SessionUpdate::ToolCall(tool_call("call-1", "Terminal")));
@@ -406,8 +416,17 @@ fn progress_updates_render_nothing_until_the_call_finishes() {
 
     // A call still running has no outcome to show, and emitting one would put
     // a premature result block in the transcript.
-    assert!(running.is_empty());
-    assert!(pending.is_empty());
+    assert_eq!(running.len(), 1);
+    assert_eq!(pending.len(), 1);
+    let call = tool::from_arguments(&updated_args(&running[0])).unwrap();
+    assert_eq!(call.status, ToolCallStatus::InProgress);
+    assert_eq!(tool::result_text(&call), "working");
+    assert_eq!(
+        tool::from_arguments(&updated_args(&pending[0]))
+            .unwrap()
+            .status,
+        ToolCallStatus::Pending
+    );
 }
 
 #[test]
@@ -495,6 +514,64 @@ fn the_dialog_names_what_is_being_approved() {
     let actions = translator.request_permission(&permission_request("edit main.rs"));
 
     assert_eq!(asked_question(&actions[0]).question, "Allow edit main.rs?");
+}
+
+#[test]
+fn a_permission_dialog_preserves_the_agents_title_and_reason() {
+    let mut translator = translator();
+    let mut request = permission_request("run command");
+    request.meta = Some(serde_json::Map::from_iter([(
+        "permission".to_owned(),
+        serde_json::json!({
+            "version": 1,
+            "title": "Confirm command execution",
+            "description": "Reason: this action requires explicit confirmation",
+        }),
+    )]));
+
+    let actions = translator.request_permission(&request);
+
+    assert_eq!(
+        asked_question(&actions[0]).question,
+        "Confirm command execution\n\nReason: this action requires explicit confirmation"
+    );
+}
+
+#[test]
+fn a_permission_reason_without_a_title_keeps_the_tool_heading() {
+    let mut translator = translator();
+    let mut request = permission_request("run command");
+    request.meta = Some(serde_json::Map::from_iter([(
+        "permission".to_owned(),
+        serde_json::json!({
+            "version": 1,
+            "description": "Reason: explicit approval is required",
+        }),
+    )]));
+
+    let actions = translator.request_permission(&request);
+
+    assert_eq!(
+        asked_question(&actions[0]).question,
+        "Allow run command?\n\nReason: explicit approval is required"
+    );
+}
+
+#[test]
+fn a_permission_request_that_defaults_to_no_does_not_recommend_yes() {
+    let mut translator = translator();
+    let mut request = permission_request("run command");
+    request.meta = Some(serde_json::Map::from_iter([(
+        "permission".to_owned(),
+        serde_json::json!({"version": 1, "defaultToNo": true}),
+    )]));
+
+    let actions = translator.request_permission(&request);
+
+    assert_eq!(
+        choices(&asked_question(&actions[0])).recommended_option_index,
+        2
+    );
 }
 
 #[test]
@@ -745,7 +822,7 @@ fn an_update_can_carry_both_arguments_and_an_outcome() {
 }
 
 #[test]
-fn an_update_carrying_neither_arguments_nor_an_outcome_renders_nothing() {
+fn a_status_update_refreshes_the_card_without_a_result() {
     let mut translator = translator();
 
     translator.translate(&SessionUpdate::ToolCall(tool_call("call-1", "Bash")));
@@ -754,7 +831,13 @@ fn an_update_carrying_neither_arguments_nor_an_outcome_renders_nothing() {
         ToolCallUpdateFields::new().status(ToolCallStatus::InProgress),
     )));
 
-    assert!(actions.is_empty());
+    assert_eq!(actions.len(), 1);
+    assert_eq!(
+        tool::from_arguments(&updated_args(&actions[0]))
+            .unwrap()
+            .status,
+        ToolCallStatus::InProgress
+    );
 }
 
 #[test]
@@ -803,7 +886,11 @@ fn stamping_marks_each_added_message_with_the_turn() {
     let Some(client_action::Action::AddMessagesToTask(add)) = &actions[0].action else {
         panic!("a question is added as a message");
     };
-    assert!(add.messages.iter().all(|message| message.request_id == "turn-1"));
+    assert!(
+        add.messages
+            .iter()
+            .all(|message| message.request_id == "turn-1")
+    );
 }
 
 #[test]
@@ -816,7 +903,11 @@ fn stamping_leaves_an_existing_request_id_alone() {
     let Some(client_action::Action::AddMessagesToTask(add)) = &actions[0].action else {
         panic!("a question is added as a message");
     };
-    assert!(add.messages.iter().all(|message| message.request_id == "turn-1"));
+    assert!(
+        add.messages
+            .iter()
+            .all(|message| message.request_id == "turn-1")
+    );
 }
 
 #[test]
@@ -832,9 +923,11 @@ fn stamping_dates_each_added_message_once() {
         panic!("a question is added as a message");
     };
     // An undated message is restored as dated to the Unix epoch.
-    assert!(add.messages.iter().all(|message| {
-        message.timestamp.as_ref().map(|ts| ts.seconds) == Some(1_800_000_000)
-    }));
+    assert!(
+        add.messages.iter().all(|message| {
+            message.timestamp.as_ref().map(|ts| ts.seconds) == Some(1_800_000_000)
+        })
+    );
 }
 
 #[test]
@@ -873,7 +966,9 @@ fn steering_is_used_only_with_an_agent_that_advertises_it() {
     assert!(!advertises_steering(
         meta(serde_json::json!({ "steering": { "supported": false } })).as_ref()
     ));
-    assert!(!advertises_steering(meta(serde_json::json!({ "goal": {} })).as_ref()));
+    assert!(!advertises_steering(
+        meta(serde_json::json!({ "goal": {} })).as_ref()
+    ));
     assert!(!advertises_steering(None));
 }
 
@@ -922,7 +1017,10 @@ fn a_goal_is_read_from_a_session_info_update() {
         goal_update(meta(serde_json::json!({ "goal": null })).as_ref()),
         Some(None)
     );
-    assert_eq!(goal_update(meta(serde_json::json!({ "title": "x" })).as_ref()), None);
+    assert_eq!(
+        goal_update(meta(serde_json::json!({ "title": "x" })).as_ref()),
+        None
+    );
 }
 
 #[test]
@@ -1045,7 +1143,10 @@ fn a_subagents_tool_calls_show_in_its_card_not_the_conversation() {
         "_meta": { "claudeCode": { "toolName": "Bash", "parentToolUseId": "toolu_parent" } }
     })));
     let args = updated_args(&finished[0]);
-    assert_eq!(args[SUBAGENT_PROGRESS_KEY]["steps"][0]["status"], "completed");
+    assert_eq!(
+        args[SUBAGENT_PROGRESS_KEY]["steps"][0]["status"],
+        "completed"
+    );
 }
 
 #[test]
@@ -1061,7 +1162,10 @@ fn a_subagents_prose_becomes_its_activity_rather_than_conversation_text() {
     let actions = translator.translate(&chunk);
     assert_eq!(actions.len(), 1);
     let args = updated_args(&actions[0]);
-    assert_eq!(args[SUBAGENT_PROGRESS_KEY]["activity"], "The directory is empty.");
+    assert_eq!(
+        args[SUBAGENT_PROGRESS_KEY]["activity"],
+        "The directory is empty."
+    );
 
     // The parent's own prose still opens a message of its own.
     let own = translator.translate(&agent_chunk("done"));
@@ -1172,7 +1276,11 @@ fn todo_operations(actions: &[ClientAction]) -> Vec<(&'static str, Vec<String>)>
             ),
             Operation::UpdatePendingTodos(update) => (
                 "pending",
-                update.updated_pending_todos.into_iter().map(|t| t.title).collect(),
+                update
+                    .updated_pending_todos
+                    .into_iter()
+                    .map(|t| t.title)
+                    .collect(),
             ),
             Operation::MarkTodosCompleted(mark) => ("completed", mark.todo_ids),
         })
@@ -1216,10 +1324,8 @@ fn starting_on_an_entry_does_not_draw_the_list_again() {
 fn a_later_plan_marks_only_what_is_newly_done() {
     let mut translator = translator();
     translator.translate(&plan(&[("A", "completed"), ("B", "in_progress")]));
-    let operations = todo_operations(&translator.translate(&plan(&[
-        ("A", "completed"),
-        ("B", "completed"),
-    ])));
+    let operations =
+        todo_operations(&translator.translate(&plan(&[("A", "completed"), ("B", "completed")])));
     assert_eq!(operations, vec![("completed", vec![todo_id("B")])]);
 }
 
@@ -1227,10 +1333,8 @@ fn a_later_plan_marks_only_what_is_newly_done() {
 fn entries_added_one_at_a_time_rewrite_one_list() {
     let mut translator = translator();
     translator.translate(&plan(&[("A", "pending")]));
-    let operations = todo_operations(&translator.translate(&plan(&[
-        ("A", "pending"),
-        ("B", "pending"),
-    ])));
+    let operations =
+        todo_operations(&translator.translate(&plan(&[("A", "pending"), ("B", "pending")])));
     assert_eq!(
         operations,
         vec![("rewrite", vec!["A".to_owned(), "B".to_owned()])]
@@ -1269,7 +1373,11 @@ fn a_background_subagent_finishes_when_the_agent_is_woken_after_its_last_word() 
         "size": 10,
         "_meta": { "_claude/origin": { "kind": "task-notification" } }
     })));
-    assert_eq!(woken.len(), 1, "only the subagent that had its last word finishes");
+    assert_eq!(
+        woken.len(),
+        1,
+        "only the subagent that had its last word finishes"
+    );
     assert!(updated_args(&woken[0])[SUBAGENT_PROGRESS_KEY]["finished_at_ms"].is_number());
 
     let ordinary = translator.translate(&update_from(serde_json::json!({
@@ -1298,9 +1406,16 @@ fn a_codex_subagent_is_one_row_from_start_to_end() {
     let started = translator.translate(&codex_subagent_event("call_1", "thread-1", "started"));
     assert_eq!(action_kind(&started[0]), "add");
 
-    let completed =
-        translator.translate(&codex_subagent_event("subagent-completed-1", "thread-1", "completed"));
-    assert_eq!(completed.len(), 1, "the end updates the row rather than adding one");
+    let completed = translator.translate(&codex_subagent_event(
+        "subagent-completed-1",
+        "thread-1",
+        "completed",
+    ));
+    assert_eq!(
+        completed.len(),
+        1,
+        "the end updates the row rather than adding one"
+    );
     let args = updated_args(&completed[0]);
     assert_eq!(args["description"], "quick");
     assert_eq!(args["subagent_type"], "Codex");
@@ -1329,8 +1444,11 @@ fn a_codex_subagent_first_heard_from_mid_run_still_gets_a_row() {
     let interacted =
         translator.translate(&codex_subagent_event("call_2", "thread-1", "interacted"));
     assert_eq!(action_kind(&interacted[0]), "add");
-    let completed =
-        translator.translate(&codex_subagent_event("subagent-completed-2", "thread-1", "completed"));
+    let completed = translator.translate(&codex_subagent_event(
+        "subagent-completed-2",
+        "thread-1",
+        "completed",
+    ));
     assert_eq!(completed.len(), 1, "the end updates the row it was given");
     assert!(updated_args(&completed[0])[SUBAGENT_PROGRESS_KEY]["finished_at_ms"].is_number());
 
@@ -1344,8 +1462,219 @@ fn a_codex_subagent_first_heard_from_mid_run_still_gets_a_row() {
 fn a_codex_subagent_handed_work_in_a_later_turn_gets_a_row_there() {
     let mut translator = translator();
     translator.translate(&codex_subagent_event("call_1", "thread-1", "started"));
-    translator.translate(&codex_subagent_event("subagent-completed-1", "thread-1", "completed"));
+    translator.translate(&codex_subagent_event(
+        "subagent-completed-1",
+        "thread-1",
+        "completed",
+    ));
     translator.end_turn();
     let again = translator.translate(&codex_subagent_event("call_2", "thread-1", "interacted"));
     assert_eq!(action_kind(&again[0]), "add");
+}
+
+#[test]
+fn completion_without_content_keeps_the_last_streamed_output() {
+    let mut translator = translator();
+    translator.translate(&SessionUpdate::ToolCall(tool_call("call-1", "Terminal")));
+    translator.translate(&finished(
+        "call-1",
+        ToolCallStatus::InProgress,
+        "complete output",
+    ));
+
+    let actions = translator.translate(&SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        "call-1",
+        ToolCallUpdateFields::new().status(ToolCallStatus::Completed),
+    )));
+
+    let call = tool::from_arguments(&updated_args(&actions[0])).unwrap();
+    assert_eq!(tool::result_text(&call), "complete output");
+    let Some(tool_call_result::Result::CallMcpTool(result)) = added_tool_result(&actions[1]).result
+    else {
+        panic!("expected MCP result");
+    };
+    assert!(
+        matches!(result.result, Some(call_mcp_tool_result::Result::Success(ref success)) if matches!(&success.results[0].result, Some(success::result::Result::Text(text)) if text.text == "complete output"))
+    );
+}
+
+#[test]
+fn structured_diff_updates_survive_message_serialization() {
+    let mut translator = translator();
+    translator.translate(&SessionUpdate::ToolCall(
+        ToolCall::new("edit-1", "Edit").kind(ToolKind::Edit),
+    ));
+    let actions = translator.translate(&update_from(serde_json::json!({
+        "sessionUpdate": "tool_call_update", "toolCallId": "edit-1", "status": "completed",
+        "content": [{"type": "diff", "path": "/src/main.rs", "oldText": "before", "newText": "after"}]
+    })));
+    let call = tool::from_arguments(&updated_args(&actions[0])).unwrap();
+    assert!(
+        matches!(&call.content[0], ToolCallContent::Diff(diff) if diff.old_text.as_deref() == Some("before") && diff.new_text == "after")
+    );
+}
+
+#[test]
+fn agent_image_messages_get_a_completed_read_only_card() {
+    let mut translator = translator();
+    let actions = translator.translate(&update_from(serde_json::json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"}
+    })));
+    let Some(tool_call::Tool::CallMcpTool(mcp)) = added_tool_call(&actions[0]).tool else {
+        panic!("expected MCP transport");
+    };
+    let call = tool::from_arguments(&struct_to_json(&mcp.args.unwrap())).unwrap();
+    assert_eq!(call.status, ToolCallStatus::Completed);
+    assert!(
+        matches!(&call.content[0], ToolCallContent::Content(content) if matches!(&content.content, ContentBlock::Image(image) if image.data == "aGVsbG8="))
+    );
+    assert_eq!(actions.len(), 2);
+}
+
+#[test]
+fn presentation_keeps_exact_integers_through_protobuf_storage() {
+    let mut translator = translator();
+    let actions = translator.translate(&SessionUpdate::ToolCall(
+        ToolCall::new("read-1", "Read")
+            .kind(ToolKind::Read)
+            .locations(vec![
+                agent_client_protocol::schema::v1::ToolCallLocation::new("/src/main.rs").line(25),
+            ])
+            .raw_input(serde_json::json!({"offset": 25, "id": 9007199254740993_u64})),
+    ));
+    let Some(tool_call::Tool::CallMcpTool(mcp)) = added_tool_call(&actions[0]).tool else {
+        panic!("expected MCP transport");
+    };
+    let call = tool::from_arguments(&struct_to_json(&mcp.args.unwrap())).unwrap();
+    assert_eq!(call.locations[0].line, Some(25));
+    assert_eq!(
+        call.raw_input.unwrap()["id"].as_u64(),
+        Some(9007199254740993)
+    );
+}
+
+#[test]
+fn terminal_updates_persist_without_emitting_a_tool_result() {
+    use agent_client_protocol::schema::v1::Terminal;
+    let mut translator = translator();
+    translator.translate(&SessionUpdate::ToolCall(
+        tool_call("pty", "Terminal")
+            .content(vec![ToolCallContent::Terminal(Terminal::new("terminal-1"))]),
+    ));
+    translator.translate(&SessionUpdate::ToolCall(tool_call("other", "Unrelated")));
+    let snapshot = serde_json::json!({ "output": "hello", "screen": "hello", "truncated": false });
+
+    let actions = translator.terminal_output("terminal-1", snapshot.clone());
+
+    assert_eq!(actions.len(), 1);
+    let call = tool::from_arguments(&updated_args(&actions[0])).unwrap();
+    assert_eq!(call.tool_call_id.to_string(), "pty");
+    assert_eq!(call.status, ToolCallStatus::Pending);
+    assert_eq!(
+        call.meta.unwrap()[tool::TERMINAL_OUTPUT_KEY]["terminal-1"],
+        snapshot
+    );
+    assert!(
+        translator
+            .terminal_output("terminal-1", snapshot)
+            .is_empty()
+    );
+    assert!(
+        translator
+            .terminal_output("missing", serde_json::json!({}))
+            .is_empty()
+    );
+}
+
+#[test]
+fn background_terminal_updates_keep_the_original_message_after_a_new_turn() {
+    use agent_client_protocol::schema::v1::Terminal;
+    let mut translator = translator();
+    translator.translate(&SessionUpdate::ToolCall(
+        tool_call("pty", "Terminal")
+            .content(vec![ToolCallContent::Terminal(Terminal::new("terminal-1"))]),
+    ));
+    translator.end_turn();
+    translator.translate(&SessionUpdate::ToolCall(tool_call("pty", "Next turn")));
+
+    let actions = translator.terminal_output(
+        "terminal-1",
+        serde_json::json!({ "output": "background completed" }),
+    );
+
+    assert_eq!(actions.len(), 1);
+    let Some(client_action::Action::UpdateTaskMessage(update)) = &actions[0].action else {
+        panic!("expected arguments update")
+    };
+    assert_eq!(update.message.as_ref().unwrap().id, "msg-1");
+    let call = tool::from_arguments(&updated_args(&actions[0])).unwrap();
+    assert_eq!(call.title, "Terminal");
+}
+
+#[test]
+fn terminal_snapshots_replace_unsupported_metadata_and_survive_completion() {
+    use agent_client_protocol::schema::v1::Terminal;
+    let mut translator = translator();
+    let mut call = tool_call("pty", "Terminal")
+        .content(vec![ToolCallContent::Terminal(Terminal::new("terminal-1"))]);
+    call.meta = Some(
+        serde_json::from_value(serde_json::json!({ tool::TERMINAL_OUTPUT_KEY: "unsupported" }))
+            .unwrap(),
+    );
+    translator.translate(&SessionUpdate::ToolCall(call));
+    let snapshot = serde_json::json!({ "output": "final output" });
+    assert_eq!(
+        translator
+            .terminal_output("terminal-1", snapshot.clone())
+            .len(),
+        1
+    );
+    let fields = ToolCallUpdateFields::new().status(ToolCallStatus::Completed);
+
+    let actions = translator.translate(&SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        "pty", fields,
+    )));
+
+    let call = tool::from_arguments(&updated_args(&actions[0])).unwrap();
+    assert_eq!(
+        call.meta.unwrap()[tool::TERMINAL_OUTPUT_KEY]["terminal-1"],
+        snapshot
+    );
+    assert_eq!(call.status, ToolCallStatus::Completed);
+}
+
+#[test]
+fn an_agent_error_keeps_the_cause_it_put_in_data() {
+    use crate::session::describe_error;
+
+    let error = agent_client_protocol::Error::new(-32603, "Internal error")
+        .data(serde_json::json!({ "reason": "usage limit reached" }));
+
+    let described = describe_error(&error);
+
+    assert!(described.starts_with("Internal error"));
+    assert!(described.contains("usage limit reached"));
+}
+
+#[test]
+fn an_agent_error_drops_data_that_repeats_its_message() {
+    use crate::session::describe_error;
+
+    let error = agent_client_protocol::Error::new(-32603, "Internal error")
+        .data(serde_json::json!("Internal error"));
+
+    assert_eq!(describe_error(&error), "Internal error");
+}
+
+#[test]
+fn a_long_agent_error_is_cut_on_a_character_boundary() {
+    use crate::session::describe_error;
+
+    let error = agent_client_protocol::Error::new(-32603, "额".repeat(1500));
+
+    let described = describe_error(&error);
+
+    assert_eq!(described.chars().count(), 1001);
+    assert!(described.ends_with('…'));
 }

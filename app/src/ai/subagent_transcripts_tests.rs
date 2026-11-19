@@ -14,10 +14,13 @@ fn a_request_written_in_parts_is_counted_once() {
     assert_eq!(usage.context_tokens, 2 + 14807 + 691);
     assert_eq!(usage.effort.as_deref(), Some("medium"));
     // Opus 5.5: $4 input, $20 output, $0.2 cache read, $8 cache write per million.
-    let expected = (2. * 4. + 101. * 20. + 14807. * 8. + 2. * 4. + 5. * 20. + 14807. * 0.2
-        + 691. * 8.)
-        / 1e6;
-    assert!((usage.cost - expected).abs() < 1e-9, "{} != {expected}", usage.cost);
+    let expected =
+        (2. * 4. + 101. * 20. + 14807. * 8. + 2. * 4. + 5. * 20. + 14807. * 0.2 + 691. * 8.) / 1e6;
+    assert!(
+        (usage.cost - expected).abs() < 1e-9,
+        "{} != {expected}",
+        usage.cost
+    );
     assert_eq!(usage.last_activity_ms, Some(1_793_609_590_763));
 }
 
@@ -44,6 +47,8 @@ fn a_codex_record_gives_model_effort_context_and_steps() {
     assert_eq!(usage.context_tokens, 13356);
     assert_eq!(usage.context_window, Some(258400));
     assert!(usage.is_finished);
+    assert_eq!(usage.started_at_ms, Some(1_793_614_327_183));
+    assert_eq!(usage.finished_at_ms, Some(1_793_614_355_998));
     assert_eq!(usage.steps.len(), 1);
     assert_eq!(usage.steps[0].title, "sleep 20 && date");
     assert!(usage.steps[0].finished_at_ms.is_some());
@@ -81,4 +86,6 @@ fn a_reused_codex_subagent_counts_only_its_latest_turn() {
     assert_eq!(usage.total_output_tokens, 10.);
     assert_eq!(usage.cached_input_tokens, 80.);
     assert!(usage.is_finished);
+    assert_eq!(usage.started_at_ms, Some(1_793_613_900_000));
+    assert_eq!(usage.finished_at_ms, Some(1_793_613_901_000));
 }

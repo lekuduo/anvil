@@ -125,7 +125,10 @@ impl Input {
             );
         }
 
-        column.add_child(self.render_input_box(show_vim_status, appearance, app));
+        column.add_child(self.with_local_agent_button_after_editor(
+            self.render_input_box(show_vim_status, appearance, app),
+            app,
+        ));
 
         if should_show_terminal_input_message_bar(&model, app) {
             column.add_child(

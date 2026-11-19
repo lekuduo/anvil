@@ -1,7 +1,6 @@
 //! Renders the AI output portion of the AI block.
 //!
 //! This includes text, code snippets, suggested commands, and interactive inline action UX.
-use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 #[allow(unused_imports)]
@@ -108,7 +107,7 @@ use crate::ai::blocklist::usage::rollup::compute_orchestration_rollup;
 use crate::ai::blocklist::view_util::{
     FAILED_OUTPUT_USAGE_NOTICE_TEXT, format_usage, should_show_failed_output_usage_notice,
 };
-use crate::ai::blocklist::{AIBlockResponseRating, BlocklistAIActionModel, SuggestionChipView};
+use crate::ai::blocklist::{BlocklistAIActionModel, SuggestionChipView};
 use crate::ai::paths::shell_native_absolute_path;
 use crate::ai::skills::{
     SkillManager, SkillOpenOrigin, icon_override_for_skill_name, render_skill_button,
@@ -121,7 +120,6 @@ use crate::settings::AISettings;
 use crate::settings_view::SettingsSection;
 use crate::terminal::ShellLaunchData;
 #[cfg(not(target_family = "wasm"))]
-use crate::terminal::input::slash_commands::fork_button_action;
 use crate::terminal::model::session::active_session::ActiveSession;
 use crate::terminal::shared_session::SharedSessionStatus;
 use crate::ui_components::blended_colors;
@@ -173,7 +171,6 @@ pub(crate) struct Props<'a> {
     pub(super) suggested_agent_mode_workflow: &'a Option<ViewHandle<SuggestionChipView>>,
     pub(super) manage_rules_button: &'a ViewHandle<ActionButton>,
     pub(super) keyboard_navigable_buttons: Option<&'a ViewHandle<KeyboardNavigableButtons>>,
-    pub(super) response_rating: &'a OnceCell<AIBlockResponseRating>,
     pub(super) request_refunded_count: Option<i32>,
     pub(super) search_codebase_view: &'a HashMap<AIAgentActionId, ViewHandle<SearchCodebaseView>>,
     pub(super) web_search_views: &'a HashMap<MessageId, ViewHandle<WebSearchView>>,
@@ -189,9 +186,6 @@ pub(crate) struct Props<'a> {
     pub(super) is_turn_panel_expanded: bool,
     pub(super) shared_session_status: &'a SharedSessionStatus,
     pub(super) terminal_view_id: EntityId,
-    pub(super) is_conversation_transcript_viewer: bool,
-    #[cfg(not(target_family = "wasm"))]
-    pub(super) is_cloud_agent_context: bool,
     pub(super) aws_bedrock_credentials_error_view:
         Option<&'a ViewHandle<AwsBedrockCredentialsErrorView>>,
     pub(super) gemini_enterprise_credentials_error_view:
@@ -339,7 +333,7 @@ pub(super) fn render(props: Props, app: &AppContext) -> Box<dyn Element> {
 
                             let text_sections = render_text_sections(
                                 TextSectionsProps {
-                                    model: props.model,
+                                    is_restored: props.model.is_restored(),
                                     starting_text_section_index: &mut text_section_index,
                                     starting_code_section_index: &mut code_section_index,
                                     starting_table_section_index: &mut table_section_index,
@@ -1172,6 +1166,14 @@ pub(super) fn render(props: Props, app: &AppContext) -> Box<dyn Element> {
                     .flatten()
                 {
                     output_items.add_child(footer);
+                }
+                // Every earlier reply can be saved too, from a lone button where it ends.
+                else if request_type.is_active()
+                    && !status.is_streaming()
+                    && ends_earlier_reply(props, app)
+                    && let Some(save_button) = render_save_button(props, app)
+                {
+                    output_items.add_child(Container::new(save_button).finish());
                 }
 
                 if let Some(request_refunded_count) = props.request_refunded_count {
@@ -3486,6 +3488,67 @@ fn turn_panel_data_for_block(props: Props, app: &AppContext) -> Option<TurnPanel
     conversation.turn_panel_data(exchange_id)
 }
 
+/// The button that saves the reply ending at this block to read again from the saved panel,
+/// filled in yellow once saved.
+fn render_save_button(props: Props, app: &AppContext) -> Option<Box<dyn Element>> {
+    let exchange_id = props.model.exchange_id(app)?;
+    let appearance = Appearance::as_ref(app);
+    let ui_builder = appearance.ui_builder().clone();
+    let (style_override, style_override_with_background) = footer_icon_button_styles(app);
+    let is_saved = crate::ai::saved_replies::is_saved(&exchange_id.to_string());
+    let tooltip = if is_saved { "Remove from saved" } else { "Save reply" };
+    let saved_style = UiComponentStyles {
+        font_color: Some(ColorU::new(0xF5, 0xC5, 0x42, 0xFF).into()),
+        ..style_override
+    };
+    let saved_style_with_background = UiComponentStyles {
+        font_color: saved_style.font_color,
+        ..style_override_with_background
+    };
+    let (style, style_with_background) = if is_saved {
+        (saved_style, saved_style_with_background)
+    } else {
+        (style_override, style_override_with_background)
+    };
+    Some(
+        icon_button(
+            appearance,
+            if is_saved {
+                Icon::BookmarkFilled
+            } else {
+                Icon::Bookmark
+            },
+            false,
+            props.state_handles.save_reply_handle.clone(),
+        )
+        .with_tooltip(move || ui_builder.tool_tip(tooltip.to_string()).build().finish())
+        .with_style(style)
+        .with_hovered_styles(style_with_background)
+        .with_active_styles(style_with_background)
+        .build()
+        .on_click(|ctx, _, _| ctx.dispatch_typed_action(AIBlockAction::ToggleSaved))
+        .finish(),
+    )
+}
+
+/// Whether this block ends a reply that is not the conversation's latest: the next exchange
+/// is the user's next query. The latest reply's save button is in its footer instead.
+fn ends_earlier_reply(props: Props, app: &AppContext) -> bool {
+    let (Some(exchange_id), Some(conversation_id)) =
+        (props.model.exchange_id(app), props.model.conversation_id(app))
+    else {
+        return false;
+    };
+    let Some(conversation) = BlocklistAIHistoryModel::as_ref(app).conversation(&conversation_id)
+    else {
+        return false;
+    };
+    let mut exchanges = conversation
+        .root_task_exchanges()
+        .skip_while(|exchange| exchange.id != exchange_id);
+    exchanges.next().is_some() && exchanges.next().is_some_and(|next| next.has_user_query())
+}
+
 fn render_response_footer(props: Props, app: &AppContext) -> Option<Box<dyn Element>> {
     if props.model.status(app).is_streaming() {
         return None;
@@ -3498,103 +3561,8 @@ fn render_response_footer(props: Props, app: &AppContext) -> Option<Box<dyn Elem
     // Show footer for any terminal state (complete, cancelled, or failed)
     let (style_override, style_override_with_background) = footer_icon_button_styles(app);
 
-    let ui_builder = appearance.ui_builder().clone();
-
-    // Thumbs up/down buttons.
-    // (we hide these when you're in view-only mode).
-    if !is_passive_code_diff && !props.is_conversation_transcript_viewer {
-        let thumbs_up_button = icon_button(
-            appearance,
-            Icon::ThumbsUp,
-            matches!(
-                props.response_rating.get(),
-                Some(AIBlockResponseRating::Positive)
-            ),
-            props.state_handles.thumbs_up_handle.clone(),
-        )
-        .with_tooltip(move || {
-            ui_builder
-                .tool_tip("Good response".to_string())
-                .build()
-                .finish()
-        })
-        .with_style(style_override)
-        .with_hovered_styles(style_override_with_background)
-        .with_active_styles(style_override_with_background);
-
-        let ui_builder = appearance.ui_builder().clone();
-        let thumbs_down_button = icon_button(
-            appearance,
-            Icon::ThumbsDown,
-            matches!(
-                props.response_rating.get(),
-                Some(AIBlockResponseRating::Negative)
-            ),
-            props.state_handles.thumbs_down_handle.clone(),
-        )
-        .with_tooltip(move || {
-            ui_builder
-                .clone()
-                .tool_tip("Bad response".to_string())
-                .build()
-                .finish()
-        })
-        .with_style(style_override)
-        .with_hovered_styles(style_override_with_background)
-        .with_active_styles(style_override_with_background);
-
-        let (thumbs_up_button_element, thumbs_down_button_element) =
-            match props.response_rating.get() {
-                Some(rating) => {
-                    // Mark the button that wasn't selected as disabled.
-                    // (The button that _was_ selected will not be clickable since it's marked active).
-                    match rating {
-                        AIBlockResponseRating::Positive => (
-                            thumbs_up_button.build().with_cursor(Cursor::Arrow).finish(),
-                            thumbs_down_button
-                                .disabled()
-                                .with_disabled_styles(Default::default())
-                                .build()
-                                .finish(),
-                        ),
-                        AIBlockResponseRating::Negative => (
-                            thumbs_up_button
-                                .disabled()
-                                .with_disabled_styles(Default::default())
-                                .build()
-                                .finish(),
-                            thumbs_down_button
-                                .build()
-                                .with_cursor(Cursor::Arrow)
-                                .finish(),
-                        ),
-                    }
-                }
-                None => (
-                    thumbs_up_button
-                        .build()
-                        .on_click(|ctx, _, _| {
-                            ctx.dispatch_typed_action(AIBlockAction::Rated { is_positive: true })
-                        })
-                        .finish(),
-                    thumbs_down_button
-                        .build()
-                        .on_click(|ctx, _, _| {
-                            ctx.dispatch_typed_action(AIBlockAction::Rated { is_positive: false })
-                        })
-                        .finish(),
-                ),
-            };
-        flex.add_child(
-            Container::new(thumbs_up_button_element)
-                .with_margin_right(2.)
-                .finish(),
-        );
-        flex.add_child(
-            Container::new(thumbs_down_button_element)
-                .with_margin_right(2.)
-                .finish(),
-        );
+    if !is_passive_code_diff && let Some(save_button) = render_save_button(props, app) {
+        flex.add_child(Container::new(save_button).with_margin_right(2.).finish());
     }
 
     if !props.shared_session_status.is_finished_viewer() && !FeatureFlag::AgentView.is_enabled() {
@@ -3621,39 +3589,6 @@ fn render_response_footer(props: Props, app: &AppContext) -> Option<Box<dyn Elem
         flex.add_child(continue_button);
     }
 
-    #[cfg(not(target_family = "wasm"))]
-    if !props.is_conversation_transcript_viewer {
-        let fork_button_tooltip = fork_button_action(
-            props.model.conversation_id(app),
-            props.is_cloud_agent_context,
-            app,
-        )
-        .tooltip;
-
-        let ui_builder = appearance.ui_builder().clone();
-        let fork_button = icon_button(
-            appearance,
-            Icon::ArrowSplit,
-            false,
-            props.state_handles.fork_conversation_handle.clone(),
-        )
-        .with_tooltip(move || {
-            ui_builder
-                .tool_tip(fork_button_tooltip.to_string())
-                .build()
-                .finish()
-        })
-        .with_style(style_override)
-        .with_hovered_styles(style_override_with_background)
-        .with_active_styles(style_override_with_background)
-        .build()
-        .on_click(|ctx, _, _| {
-            ctx.dispatch_typed_action(AIBlockAction::ForkConversation);
-        })
-        .finish();
-
-        flex.add_child(fork_button);
-    }
 
     let turn_panel_data = FeatureFlag::PricingTransparency
         .is_enabled()
@@ -4118,7 +4053,7 @@ fn render_collapsible_text_block_section(
     let mut image_section_index = 0;
     let rendered_sections = render_text_sections(
         TextSectionsProps {
-            model: props.model,
+            is_restored: props.model.is_restored(),
             starting_text_section_index: text_section_index,
             starting_code_section_index: code_section_index,
             starting_table_section_index: &mut table_section_index,

@@ -26,7 +26,7 @@ repurposed for the local agents.
 ## Requirements
 
 - macOS (the only platform tested so far)
-- [Node.js](https://nodejs.org) 20 or later
+- [Node.js](https://nodejs.org) 22 or later
 - At least one agent CLI, installed and logged in:
   - [Claude Code](https://docs.anthropic.com/en/docs/claude-code): `npm install -g @anthropic-ai/claude-code`, then run `claude` once to sign in
   - [Codex](https://github.com/openai/codex): `brew install codex` or `npm install -g @openai/codex`, then run `codex` once to sign in

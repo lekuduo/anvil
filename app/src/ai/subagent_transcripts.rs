@@ -23,8 +23,11 @@ pub(crate) struct TranscriptUsage {
     pub(crate) cost: f64,
     /// The tokens in its context at its latest request.
     pub(crate) context_tokens: u64,
-    /// Whether Claude Code has marked it finished.
+    /// Whether the agent has marked it finished.
     pub(crate) is_finished: bool,
+    /// The latest run's boundaries, when the agent records explicit lifecycle events.
+    pub(crate) started_at_ms: Option<u64>,
+    pub(crate) finished_at_ms: Option<u64>,
     /// When its transcript was last written to, in milliseconds since the epoch.
     pub(crate) last_activity_ms: Option<u64>,
     /// The size of its model's context window, when the record says.
@@ -58,7 +61,9 @@ pub(crate) fn read(path: &str) -> Option<TranscriptUsage> {
     let path = PathBuf::from(path);
     let length = std::fs::metadata(&path).ok()?.len();
     let is_finished = is_marked_finished(&path);
-    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((cached_length, cached_finished, usage)) = cache.get(&path)
         && *cached_length == length
         && *cached_finished == is_finished
@@ -127,7 +132,10 @@ fn parse(transcript: &str) -> TranscriptUsage {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        match requests.iter_mut().find(|(known, _, _)| !id.is_empty() && *known == id) {
+        match requests
+            .iter_mut()
+            .find(|(known, _, _)| !id.is_empty() && *known == id)
+        {
             Some(request) => request.2 = tokens,
             None => requests.push((id, model, tokens)),
         }
@@ -166,7 +174,9 @@ static CODEX_FILES: LazyLock<Mutex<HashMap<String, PathBuf>>> =
 pub(crate) fn read_codex(thread: &str) -> Option<TranscriptUsage> {
     let path = codex_file(thread)?;
     let length = std::fs::metadata(&path).ok()?.len();
-    let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((cached_length, _, usage)) = cache.get(&path)
         && *cached_length == length
     {
@@ -178,7 +188,9 @@ pub(crate) fn read_codex(thread: &str) -> Option<TranscriptUsage> {
 }
 
 fn codex_file(thread: &str) -> Option<PathBuf> {
-    let mut known = CODEX_FILES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut known = CODEX_FILES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(path) = known.get(thread) {
         return Some(path.clone());
     }
@@ -273,15 +285,22 @@ fn parse_codex(record: &str) -> TranscriptUsage {
             // latest is the run being shown, so a new turn starts the tally over.
             (_, Some("task_started")) => {
                 usage.is_finished = false;
+                usage.started_at_ms = at;
+                usage.finished_at_ms = None;
                 usage.steps.clear();
                 call_ids.clear();
                 usage.total_output_tokens = 0.;
                 usage.cached_input_tokens = 0.;
                 usage.last_request = None;
             }
-            (_, Some("task_complete")) => usage.is_finished = true,
+            (_, Some("task_complete")) => {
+                usage.is_finished = true;
+                usage.finished_at_ms = at;
+            }
             (_, Some("custom_tool_call" | "function_call")) => {
-                let input = text("input").or_else(|| text("arguments")).unwrap_or_default();
+                let input = text("input")
+                    .or_else(|| text("arguments"))
+                    .unwrap_or_default();
                 usage.steps.push(TranscriptStep {
                     tool: text("name").unwrap_or_else(|| "tool".to_owned()),
                     title: command_of(&input),
@@ -321,7 +340,13 @@ fn command_of(input: &str) -> String {
             }
         }
     }
-    input.lines().next().unwrap_or_default().chars().take(120).collect()
+    input
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(120)
+        .collect()
 }
 
 fn request_cost(model: &str, [input, output, read, write]: &[f64; 4]) -> f64 {

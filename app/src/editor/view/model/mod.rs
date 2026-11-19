@@ -1,4 +1,5 @@
 mod buffer;
+mod collapsed_paste;
 mod display_map;
 mod selections;
 
@@ -74,6 +75,7 @@ pub struct EditorSnapshot {
     /// for [`Self::selections`], we use [`TextRun`]s instead
     /// of [`Fragment`]s or similar to describe the buffer text.
     buffer_text_runs: Vec<TextRun>,
+    collapsed_paste_ranges: Vec<Range<CharOffset>>,
 }
 
 impl EditorSnapshot {
@@ -81,6 +83,7 @@ impl EditorSnapshot {
         Self {
             selections,
             buffer_text_runs,
+            collapsed_paste_ranges: Vec::new(),
         }
     }
 
@@ -444,6 +447,8 @@ pub struct EditorModel {
 
     /// The buffer text before the last edit / undo / redo.
     last_buffer_text: String,
+
+    collapsed_paste_ranges: Vec<Range<Anchor>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -565,6 +570,7 @@ impl EditorModel {
             max_buffer_len,
             valid_input_type,
             last_buffer_text: base_text,
+            collapsed_paste_ranges: Vec::new(),
         }
     }
 
@@ -908,6 +914,7 @@ impl EditorModel {
 
     pub fn unfold(&mut self, ctx: &mut ModelContext<Self>) {
         if self.can_edit() {
+            self.expand_pasted_text(ctx);
             let map = self.display_map(ctx);
             let buffer = self.buffer(ctx);
             let ranges = self
@@ -972,7 +979,9 @@ impl EditorModel {
     }
 
     pub fn as_snapshot<C: ModelAsRef>(&self, ctx: &C) -> EditorSnapshot {
-        self.buffer(ctx).snapshot()
+        let mut snapshot = self.buffer(ctx).snapshot();
+        snapshot.collapsed_paste_ranges = self.active_collapsed_paste_ranges(ctx);
+        snapshot
     }
 
     pub fn buffer_edit<I, S, T>(
@@ -1423,6 +1432,7 @@ impl EditorModel {
                 .collect()
         };
         self.vim_visual_tails = new_visual_tails;
+        self.restore_collapsed_pastes(snapshot.collapsed_paste_ranges, ctx);
     }
 
     pub fn selection_insertion_index(&self, start: &Anchor, app: &AppContext) -> usize {
@@ -3011,9 +3021,12 @@ impl EditorModel {
         ctx: &mut ModelContext<Self>,
     ) {
         match event {
-            buffer::Event::Edited { edit_origin, .. } => ctx.emit(EditorModelEvent::Edited {
-                edit_origin: *edit_origin,
-            }),
+            buffer::Event::Edited { edit_origin, .. } => {
+                self.refresh_collapsed_pastes(ctx);
+                ctx.emit(EditorModelEvent::Edited {
+                    edit_origin: *edit_origin,
+                });
+            }
             buffer::Event::SelectionsChanged => ctx.emit(EditorModelEvent::SelectionsChanged),
             buffer::Event::StylesUpdated => ctx.emit(EditorModelEvent::StylesUpdated),
             buffer::Event::UpdatePeers { operations } => ctx.emit(EditorModelEvent::UpdatePeers {
@@ -3054,7 +3067,7 @@ impl EditorModel {
         self.selections(ctx).clone().mapped(|selection| {
             let start = selection.start().to_char_offset(self.buffer(ctx)).unwrap();
             let end = selection.end().to_char_offset(self.buffer(ctx)).unwrap();
-            start..end
+            self.pasted_text_edit_range(start..end, ctx)
         })
     }
 

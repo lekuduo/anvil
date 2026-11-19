@@ -629,6 +629,7 @@ fn test_restoring_invalid_selections() {
                     |model, ctx| {
                         let snapshot = EditorSnapshot {
                             selections: vec1![CharOffset::from(5)..CharOffset::from(6)],
+                            collapsed_paste_ranges: Vec::new(),
                             buffer_text_runs: vec![TextRun::new(
                                 "foo".into(),
                                 TextStyle::new(),

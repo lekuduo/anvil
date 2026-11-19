@@ -15,6 +15,7 @@ pub(crate) mod onboarding;
 pub(crate) mod openwarp_launch_modal;
 pub(crate) mod orchestration_launch_modal;
 pub(crate) mod right_panel;
+pub(crate) mod saved_replies_list;
 mod startup_directory;
 mod tab_grouping;
 #[cfg(test)]
@@ -154,6 +155,7 @@ use super::tab_settings::{
     HeaderToolbarChipSelection, NewTabPlacement, TabSettings, TabSettingsChangedEvent,
     VerticalTabsDisplayGranularity, WorkspaceDecorationVisibility,
 };
+use super::text_preview::TextPreview;
 use super::util::{
     PaneViewLocator, TabMovement, TerminalSessionFallbackBehavior, WelcomeTipsViewState,
     WorkspaceMouseStates, WorkspaceState,
@@ -1198,6 +1200,7 @@ pub struct Workspace {
     notification_mailbox_view: Option<ViewHandle<NotificationMailboxView>>,
     notification_toast_stack: Option<ViewHandle<AgentNotificationToastStack>>,
     lightbox_view: Option<ViewHandle<LightboxView>>,
+    text_preview: Option<ViewHandle<Modal<TextPreview>>>,
     hoa_onboarding_flow: Option<ViewHandle<HoaOnboardingFlow>>,
     /// Pinned position for the vertical tabs callout so it doesn't move when
     /// the user toggles between vertical and horizontal tabs.
@@ -3229,6 +3232,29 @@ impl Workspace {
             Self::handle_session_settings_event,
         );
 
+        // Anvil's agents work in the background and stop to ask the user for permission, which is
+        // only useful if the user hears about it while in another app. Warp waits for the user to
+        // opt in through a banner, so a dismissed banner meant no desktop notifications ever.
+        // Anvil turns them on unless the user switched them off; doing it after subscribing above
+        // asks macOS for permission the same way turning them on in Settings does.
+        if ChannelState::channel() == Channel::Oss {
+            let notifications = SessionSettings::as_ref(ctx).notifications.value().clone();
+            if matches!(
+                notifications.mode,
+                NotificationsMode::Unset | NotificationsMode::Dismissed
+            ) {
+                SessionSettings::handle(ctx).update(ctx, |settings, ctx| {
+                    let enabled = NotificationsSettings {
+                        mode: NotificationsMode::Enabled,
+                        ..notifications
+                    };
+                    if let Err(e) = settings.notifications.set_value(enabled, ctx) {
+                        log::warn!("Error turning on desktop notifications: {e:#}");
+                    }
+                });
+            }
+        }
+
         ctx.subscribe_to_model(&WindowSettings::handle(ctx), |me, _handle, event, ctx| {
             me.handle_window_settings_changed_event(event, ctx);
         });
@@ -3576,6 +3602,7 @@ impl Workspace {
             free_ai_removal_modal,
             prompt_suggestions_unavailable_modal,
             lightbox_view: None,
+            text_preview: None,
             hoa_onboarding_flow: None,
             hoa_vtabs_callout_pinned_position: None,
             opened_from_content_deep_link,
@@ -4386,6 +4413,7 @@ impl Workspace {
                 },
                 LeftPanelDisplayedTab::WarpDrive => ToolPanelView::WarpDrive,
                 LeftPanelDisplayedTab::ConversationListView => ToolPanelView::ConversationListView,
+                LeftPanelDisplayedTab::SavedReplies => ToolPanelView::SavedReplies,
             };
             lp.restore_active_view_from_snapshot(active_view, ctx);
             lp.set_active_pane_group(pane_group.clone(), &self.working_directories_model, ctx);
@@ -20956,6 +20984,7 @@ impl Workspace {
                         ToolPanelView::GlobalSearch { .. } => "Global search",
                         ToolPanelView::WarpDrive => "Warp Drive",
                         ToolPanelView::ConversationListView => "Agent conversations",
+                        ToolPanelView::SavedReplies => "Saved replies",
                     }
                 } else {
                     "Tools panel"
@@ -21010,6 +21039,7 @@ impl Workspace {
                 ToolPanelView::GlobalSearch { .. } => "Global search",
                 ToolPanelView::WarpDrive => "Warp Drive",
                 ToolPanelView::ConversationListView => "Agent conversations",
+                ToolPanelView::SavedReplies => "Saved replies",
             }
         } else {
             "Tools panel"
@@ -24212,9 +24242,8 @@ impl Workspace {
                 entry_focus: GlobalSearchEntryFocus::Results,
             });
         }
-        if *WarpDriveSettings::as_ref(ctx).enable_warp_drive {
-            views.push(ToolPanelView::WarpDrive);
-        }
+        // Warp Drive is left out: it syncs through a Warp account, which Anvil does not use.
+        views.push(ToolPanelView::SavedReplies);
         views
     }
 
@@ -25059,7 +25088,7 @@ impl TypedActionView for Workspace {
                 ctx.notify();
             }
             OpenWarpDrive => {
-                if WarpDriveSettings::is_warp_drive_enabled(ctx) {
+                if self.left_panel_views.contains(&ToolPanelView::WarpDrive) {
                     self.open_left_panel_view(&LeftPanelAction::WarpDrive, ctx);
                 }
             }
@@ -25113,7 +25142,10 @@ impl TypedActionView for Workspace {
                 let pane_group_handle = self.active_tab_pane_group().clone();
                 self.toggle_right_panel(&pane_group_handle, ctx);
             }
-            ShowSubagents(conversation_id) => {
+            ShowSubagents {
+                conversation_id,
+                action_id,
+            } => {
                 let pane_group_handle = self.active_tab_pane_group().clone();
                 if !pane_group_handle.as_ref(ctx).right_panel_open {
                     self.update_right_panel_open_state(
@@ -25128,10 +25160,36 @@ impl TypedActionView for Workspace {
                     );
                 }
                 let conversation_id = *conversation_id;
+                let action_id = action_id.clone();
                 self.right_panel_view.update(ctx, |view, ctx| {
-                    view.show_subagents(conversation_id, ctx);
+                    view.show_subagents(conversation_id, action_id, ctx);
                 });
                 ctx.notify();
+            }
+            ShowSavedReply { id } => {
+                let pane_group_handle = self.active_tab_pane_group().clone();
+                if !pane_group_handle.as_ref(ctx).right_panel_open {
+                    self.update_right_panel_open_state(
+                        RightPanelUpdateParams {
+                            pane_group: &pane_group_handle,
+                            target_open_state: true,
+                            entrypoint: None,
+                            cli_agent: None,
+                            review_pane_context: None,
+                        },
+                        ctx,
+                    );
+                }
+                let id = id.clone();
+                self.right_panel_view.update(ctx, |view, ctx| {
+                    view.show_saved_reply(&id, ctx);
+                });
+                ctx.notify();
+            }
+            SavedRepliesChanged => {
+                self.left_panel_view.update(ctx, |view, ctx| {
+                    view.refresh_saved_replies(ctx);
+                });
             }
             #[cfg(feature = "local_fs")]
             OpenCodeReviewPanel(locator) => {
@@ -26570,7 +26628,7 @@ impl TypedActionView for Workspace {
                 }
             }
             ToggleWarpDrive => {
-                if WarpDriveSettings::is_warp_drive_enabled(ctx) {
+                if self.left_panel_views.contains(&ToolPanelView::WarpDrive) {
                     let is_showing =
                         self.left_panel_view.as_ref(ctx).active_view() == ToolPanelView::WarpDrive;
                     self.toggle_left_panel_view(&LeftPanelAction::WarpDrive, is_showing, ctx);
@@ -26772,6 +26830,28 @@ impl TypedActionView for Workspace {
                     ctx.focus(&handle);
                     self.lightbox_view = Some(handle);
                 }
+                ctx.notify();
+            }
+            OpenTextPreview { text } => {
+                let body = ctx.add_view(|ctx| TextPreview::new(text, ctx));
+                let modal = ctx.add_typed_action_view(|ctx| {
+                    Modal::new(Some("消息全文".to_owned()), body, ctx)
+                        .with_modal_style(UiComponentStyles {
+                            width: Some(900.),
+                            ..Default::default()
+                        })
+                        .with_max_height_percentage(0.85)
+                        .with_dismiss_on_click()
+                });
+                ctx.subscribe_to_view(&modal, |workspace, _, event, ctx| match event {
+                    ModalEvent::Close => {
+                        workspace.text_preview = None;
+                        workspace.focus_active_tab(ctx);
+                        ctx.notify();
+                    }
+                });
+                ctx.focus(&modal);
+                self.text_preview = Some(modal);
                 ctx.notify();
             }
             UpdateLightboxImage { index, image } => {
@@ -27999,6 +28079,10 @@ impl View for Workspace {
 
         if let Some(lightbox_view) = &self.lightbox_view {
             stack.add_child(ChildView::new(lightbox_view).finish());
+        }
+
+        if let Some(text_preview) = &self.text_preview {
+            stack.add_child(ChildView::new(text_preview).finish());
         }
 
         if let Some(handoff_modal) = &self.handoff_environment_creation_modal {

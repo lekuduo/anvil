@@ -59,6 +59,7 @@ pub(crate) mod restored_conversations;
 pub(crate) mod runner_display;
 pub(crate) mod skills;
 pub(crate) mod stored_screenshots;
+pub(crate) mod saved_replies;
 pub(crate) mod subagent_durations;
 pub(crate) mod subagent_transcripts;
 #[cfg(not(target_family = "wasm"))]
@@ -85,6 +86,8 @@ pub mod outline;
 pub(crate) use ai::paths;
 
 pub fn init(app: &mut AppContext) {
+    #[cfg(not(target_family = "wasm"))]
+    blocklist::inline_action::acp_terminal_view::init(app);
     blocklist::keyboard_navigable_buttons::init(app);
     blocklist::block::number_shortcut_buttons::init(app);
     blocklist::toggleable_items::init(app);

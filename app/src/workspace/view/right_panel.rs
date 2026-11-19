@@ -25,6 +25,7 @@ use warpui::{
 
 use crate::ai::agent::AgentReviewCommentBatch;
 use crate::ai::agent::conversation::AIConversationId;
+use crate::ai::blocklist::saved_reply_panel::SavedReplyPanel;
 use crate::ai::blocklist::subagents_panel::SubagentsPanel;
 use crate::appearance::{Appearance, AppearanceEvent};
 use crate::code::buffer_location::LocalOrRemotePath;
@@ -441,6 +442,9 @@ pub struct RightPanelView {
     subagents_panel: ViewHandle<SubagentsPanel>,
     /// Whether the panel shows a conversation's subagents rather than code review.
     showing_subagents: bool,
+    saved_reply_panel: ViewHandle<SavedReplyPanel>,
+    /// Whether the panel shows a saved reply rather than code review.
+    showing_saved_reply: bool,
 }
 
 impl RightPanelView {
@@ -515,6 +519,7 @@ impl RightPanelView {
         });
 
         let subagents_panel = ctx.add_typed_action_view(SubagentsPanel::new);
+        let saved_reply_panel = ctx.add_typed_action_view(SavedReplyPanel::new);
 
         Self {
             resizable_state_handle,
@@ -532,20 +537,38 @@ impl RightPanelView {
             panel_position: super::PanelPosition::Right,
             subagents_panel,
             showing_subagents: false,
+            saved_reply_panel,
+            showing_saved_reply: false,
         }
     }
 
     /// Shows the subagents of `conversation_id` in place of code review.
-    pub fn show_subagents(&mut self, conversation_id: AIConversationId, ctx: &mut ViewContext<Self>) {
+    pub fn show_subagents(
+        &mut self,
+        conversation_id: AIConversationId,
+        action_id: String,
+        ctx: &mut ViewContext<Self>,
+    ) {
         self.subagents_panel
-            .update(ctx, |panel, ctx| panel.show(conversation_id, ctx));
+            .update(ctx, |panel, ctx| panel.show(conversation_id, action_id, ctx));
         self.showing_subagents = true;
+        self.showing_saved_reply = false;
+        ctx.notify();
+    }
+
+    /// Shows the saved reply `id` in place of code review.
+    pub fn show_saved_reply(&mut self, id: &str, ctx: &mut ViewContext<Self>) {
+        self.saved_reply_panel
+            .update(ctx, |panel, ctx| panel.show(id, ctx));
+        self.showing_saved_reply = true;
+        self.showing_subagents = false;
         ctx.notify();
     }
 
     pub fn hide_subagents(&mut self, ctx: &mut ViewContext<Self>) {
-        if self.showing_subagents {
+        if self.showing_subagents || self.showing_saved_reply {
             self.showing_subagents = false;
+            self.showing_saved_reply = false;
             ctx.notify();
         }
     }
@@ -882,6 +905,16 @@ impl RightPanelView {
     fn render_panel_content(&self, app: &AppContext) -> Box<dyn Element> {
         let appearance = Appearance::as_ref(app);
         let close_button = self.close_button(appearance, app);
+
+        if self.showing_saved_reply {
+            return Flex::column()
+                .with_child(self.render_simple_header(close_button))
+                .with_child(
+                    Shrinkable::new(1.0, ChildView::new(&self.saved_reply_panel).finish())
+                        .finish(),
+                )
+                .finish();
+        }
 
         if self.showing_subagents {
             return Flex::column()

@@ -3,9 +3,10 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use warp_core::features::FeatureFlag;
 use warp_core::semantic_selection::SemanticSelection;
+use warpui::clipboard::ClipboardContent;
 use warpui::elements::{
-    ChildView, Container, CrossAxisAlignment, Expanded, Flex, ParentElement, SavePosition,
-    SelectableArea, SelectionHandle, Text, get_rich_content_position_id,
+    ChildView, Container, CrossAxisAlignment, Expanded, Flex, MouseStateHandle, ParentElement,
+    SavePosition, SelectableArea, SelectionHandle, Text, get_rich_content_position_id,
 };
 use warpui::fonts::{Properties, Style, Weight};
 use warpui::{
@@ -13,7 +14,9 @@ use warpui::{
     ViewHandle,
 };
 
+use super::query_preview;
 use crate::ai::blocklist::block::view_impl::common::render_user_avatar;
+use crate::ai::blocklist::block::view_impl::query::query_button;
 use crate::ai::blocklist::block::view_impl::{
     CONTENT_HORIZONTAL_PADDING, CONTENT_ITEM_VERTICAL_MARGIN,
 };
@@ -23,6 +26,7 @@ use crate::terminal::view::TerminalAction;
 use crate::ui_components::blended_colors;
 use crate::ui_components::icons::Icon;
 use crate::view_components::action_button::{ActionButton, ButtonSize, NakedTheme};
+use crate::workspace::WorkspaceAction;
 
 /// Renders a pending user query block with dimmed text and a "Queued" badge.
 /// Displayed when a follow-up prompt is queued via `/fork-and-compact <prompt>`,
@@ -39,6 +43,8 @@ pub struct PendingUserQueryBlock {
     selected_text: Arc<RwLock<Option<String>>>,
     close_button: Option<ViewHandle<ActionButton>>,
     send_now_button: Option<ViewHandle<ActionButton>>,
+    preview_button_handle: MouseStateHandle,
+    copy_button_handle: MouseStateHandle,
 }
 
 impl PendingUserQueryBlock {
@@ -79,6 +85,8 @@ impl PendingUserQueryBlock {
             selected_text: Default::default(),
             close_button,
             send_now_button,
+            preview_button_handle: Default::default(),
+            copy_button_handle: Default::default(),
         }
     }
 
@@ -104,6 +112,8 @@ pub enum PendingUserQueryBlockAction {
     Dismiss,
     SendNow,
     SelectText,
+    OpenPreview,
+    Copy,
 }
 
 pub enum PendingUserQueryBlockEvent {
@@ -129,6 +139,15 @@ impl TypedActionView for PendingUserQueryBlock {
             }
             PendingUserQueryBlockAction::SelectText => {
                 ctx.emit(PendingUserQueryBlockEvent::TextSelected);
+            }
+            PendingUserQueryBlockAction::OpenPreview => {
+                ctx.dispatch_typed_action(&WorkspaceAction::OpenTextPreview {
+                    text: self.prompt.clone(),
+                });
+            }
+            PendingUserQueryBlockAction::Copy => {
+                ctx.clipboard()
+                    .write(ClipboardContent::plain_text(self.prompt.clone()));
             }
         }
     }
@@ -158,8 +177,9 @@ impl View for PendingUserQueryBlock {
             weight: Weight::Bold,
         };
 
+        let preview = query_preview::preview(&self.prompt);
         let prompt_text = Text::new(
-            self.prompt.clone(),
+            preview.to_owned(),
             appearance.monospace_font_family(),
             appearance.monospace_font_size(),
         )
@@ -181,8 +201,28 @@ impl View for PendingUserQueryBlock {
         .with_selectable(false)
         .finish();
 
-        let selectable_child = Flex::column()
-            .with_child(prompt_text)
+        let mut selectable_child = Flex::column().with_child(prompt_text);
+        if preview.len() < self.prompt.len() {
+            let controls = Flex::row()
+                .with_child(query_button(
+                    "查看全文…",
+                    &self.preview_button_handle,
+                    PendingUserQueryBlockAction::OpenPreview,
+                    appearance,
+                ))
+                .with_child(query_button(
+                    "复制全文",
+                    &self.copy_button_handle,
+                    PendingUserQueryBlockAction::Copy,
+                    appearance,
+                ));
+            selectable_child.add_child(
+                Container::new(controls.finish())
+                    .with_padding_top(6.)
+                    .finish(),
+            );
+        }
+        let selectable_child = selectable_child
             .with_child(Container::new(queued_badge).with_margin_top(4.).finish())
             .finish();
 

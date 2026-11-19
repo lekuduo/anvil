@@ -139,6 +139,13 @@ impl AuthState {
             return state;
         }
 
+        // Anvil shares the OSS channel's bundle id and keychain service with Warp's own open-source
+        // build, so a login made there would surface Warp's cloud features here. Anvil has no Warp
+        // account, so it starts logged out and leaves that entry for the other app.
+        if ChannelState::channel() == Channel::Oss {
+            return state;
+        }
+
         // Try reading from secure storage.
         match PersistedUser::from_secure_storage(ctx) {
             Ok(persisted) => {

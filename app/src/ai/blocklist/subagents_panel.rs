@@ -14,9 +14,9 @@ use warp_core::ui::theme::color::internal_colors;
 use warp_core::ui::theme::{AnsiColorIdentifier, WarpTheme};
 use warpui::elements::new_scrollable::{NewScrollable, ScrollableAppearance, SingleAxisConfig};
 use warpui::elements::{
-    Border, ClippedScrollStateHandle, ConstrainedBox, Container, CornerRadius,
-    CrossAxisAlignment, Empty, Expanded, Flex, Hoverable, MainAxisSize, MouseStateHandle,
-    ParentElement, Radius, ScrollbarWidth, Text,
+    Border, ClippedScrollStateHandle, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment,
+    Empty, Expanded, Flex, Hoverable, MainAxisSize, MouseStateHandle, ParentElement, Radius,
+    ScrollbarWidth, Text,
 };
 use warpui::fonts::{Properties, Weight};
 use warpui::platform::Cursor;
@@ -28,7 +28,7 @@ use crate::ai::agent::{AIAgentActionType, AIAgentOutputMessageType, AIAgentOutpu
 use crate::ai::blocklist::BlocklistAIHistoryModel;
 use crate::ai::blocklist::crab::{Costume, crab_width, render_crab};
 use crate::ai::blocklist::inline_action::subagent_card::{
-    GroupMember, SubagentProgress, SubagentState, render_details,
+    GroupMember, SubagentProgress, SubagentState, group_elapsed, render_details,
 };
 use crate::ui_components::blended_colors;
 
@@ -66,6 +66,8 @@ pub enum SubagentsPanelAction {
 
 pub struct SubagentsPanel {
     conversation_id: Option<AIConversationId>,
+    /// The call of the subagent opened from, whose set of subagents is shown.
+    shown_action_id: Option<String>,
     expanded: HashSet<String>,
     finished_collapsed: bool,
     row_mouse_states: RefCell<HashMap<String, MouseStateHandle>>,
@@ -84,6 +86,7 @@ impl SubagentsPanel {
         });
         Self {
             conversation_id: None,
+            shown_action_id: None,
             expanded: HashSet::new(),
             finished_collapsed: false,
             row_mouse_states: RefCell::default(),
@@ -93,11 +96,17 @@ impl SubagentsPanel {
         }
     }
 
-    pub fn show(&mut self, conversation_id: AIConversationId, ctx: &mut ViewContext<Self>) {
+    pub fn show(
+        &mut self,
+        conversation_id: AIConversationId,
+        action_id: String,
+        ctx: &mut ViewContext<Self>,
+    ) {
         if self.conversation_id != Some(conversation_id) {
             self.expanded.clear();
         }
         self.conversation_id = Some(conversation_id);
+        self.shown_action_id = Some(action_id);
         self.keep_clock_running(ctx);
         ctx.notify();
     }
@@ -130,7 +139,11 @@ impl SubagentsPanel {
     fn fanout(&self, app: &AppContext) -> Option<Fanout> {
         let conversation =
             BlocklistAIHistoryModel::as_ref(app).conversation(&self.conversation_id?)?;
-        latest_fanout(conversation)
+        // The set the subagent opened from belongs to; failing that, the latest.
+        self.shown_action_id
+            .as_deref()
+            .and_then(|action_id| fanout_with(conversation, Some(action_id)))
+            .or_else(|| fanout_with(conversation, None))
     }
 
     /// The agent's todo list, if it has one with anything on it.
@@ -222,7 +235,11 @@ impl SubagentsPanel {
 
         let mut kind = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Center);
         if let Some(name) = progress.kind() {
-            kind.add_child(Text::new_inline(name.to_owned(), font, small).with_color(color).finish());
+            kind.add_child(
+                Text::new_inline(name.to_owned(), font, small)
+                    .with_color(color)
+                    .finish(),
+            );
         }
         if let Some(model) = progress.model_name() {
             let model = match progress.effort() {
@@ -240,17 +257,22 @@ impl SubagentsPanel {
             );
         }
 
-        // The total is unknown, so a fraction would read as finished.
-        let mut doing = match progress.step_count() {
-            0 => "Starting".to_owned(),
-            1 => "1 step".to_owned(),
-            count => format!("{count} steps"),
-        };
-        if state == SubagentState::Running
-            && let Some(tool) = progress.current_tool()
-        {
+        let mut doing = format!(
+            "{}/{} steps",
+            progress.finished_step_count(),
+            progress.step_count()
+        );
+        if state == SubagentState::Running {
             doing.push_str(" · ");
-            doing.push_str(tool);
+            doing.push_str(
+                progress
+                    .current_tool()
+                    .unwrap_or(if progress.step_count() == 0 {
+                        "Starting"
+                    } else {
+                        "Thinking"
+                    }),
+            );
         }
         let mut figures = Vec::new();
         if let Some(percent) = progress.context_percent() {
@@ -354,9 +376,13 @@ impl SubagentsPanel {
             (false, _) => format!("{label} · {count}"),
         };
         let header = Container::new(
-            Text::new_inline(text, appearance.ui_font_family(), appearance.ui_font_size() + 1.)
-                .with_color(blended_colors::text_sub(theme, theme.background()))
-                .finish(),
+            Text::new_inline(
+                text,
+                appearance.ui_font_family(),
+                appearance.ui_font_size() + 1.,
+            )
+            .with_color(blended_colors::text_sub(theme, theme.background()))
+            .finish(),
         )
         .with_margin_top(18.)
         .with_margin_bottom(4.)
@@ -451,12 +477,11 @@ impl View for SubagentsPanel {
 
         let members: Vec<&GroupMember> = fanout.entries.iter().map(|entry| &entry.member).collect();
         let tokens: u64 = members.iter().filter_map(|m| m.progress.tokens()).sum();
-        let costs: Vec<f64> = members.iter().filter_map(|m| m.progress.estimated_cost()).collect();
-        let elapsed = members
+        let costs: Vec<f64> = members
             .iter()
-            .filter_map(|m| m.progress.elapsed(m.state))
-            .max()
-            .unwrap_or_default();
+            .filter_map(|m| m.progress.estimated_cost())
+            .collect();
+        let elapsed = group_elapsed(members.iter().copied());
         column.add_child(
             Container::new(
                 Flex::row()
@@ -480,7 +505,11 @@ impl View for SubagentsPanel {
                         app,
                     ))
                     .with_child(spacer(TILE_SPACING))
-                    .with_child(tile("Time", format_clock(elapsed), app))
+                    .with_child(tile(
+                        "Time",
+                        elapsed.map(format_clock).unwrap_or_else(|| "—".to_owned()),
+                        app,
+                    ))
                     .finish(),
             )
             .with_margin_top(14.)
@@ -544,14 +573,18 @@ fn add_rows(column: &mut Flex, entries: &[&Entry], panel: &SubagentsPanel, app: 
     }
 }
 
-/// The subagents of the latest reply that started any, in the order they were started.
-fn latest_fanout(conversation: &AIConversation) -> Option<Fanout> {
+/// The subagents of the latest reply that started any — or, given `action_id`, of the reply
+/// that started that subagent — in the order they were started.
+fn fanout_with(conversation: &AIConversation, action_id: Option<&str>) -> Option<Fanout> {
     let is_agent_working = conversation.status().is_in_progress();
     conversation.exchanges_reversed().find_map(|exchange| {
         let output = exchange.output_status.output()?;
         let output = output.get();
         let is_agent_working = is_agent_working
-            || matches!(exchange.output_status, AIAgentOutputStatus::Streaming { .. });
+            || matches!(
+                exchange.output_status,
+                AIAgentOutputStatus::Streaming { .. }
+            );
         let mut entries = Vec::new();
         for message in &output.messages {
             let AIAgentOutputMessageType::Action(action) = &message.message else {
@@ -577,8 +610,15 @@ fn latest_fanout(conversation: &AIConversation) -> Option<Fanout> {
                 },
             });
         }
-        (!entries.is_empty()).then(|| Fanout {
-            title: exchange.input.iter().find_map(|input| input.display_query()),
+        let is_wanted = match action_id {
+            Some(action_id) => entries.iter().any(|entry| entry.id == action_id),
+            None => !entries.is_empty(),
+        };
+        is_wanted.then(|| Fanout {
+            title: exchange
+                .input
+                .iter()
+                .find_map(|input| input.display_query()),
             entries,
         })
     })
@@ -635,7 +675,14 @@ fn render_planned_row(
             .finish(),
         )
         .with_child(if is_current {
-            status_mark(SubagentState::Running, color, walk_step(), theme, font, size)
+            status_mark(
+                SubagentState::Running,
+                color,
+                walk_step(),
+                theme,
+                font,
+                size,
+            )
         } else {
             Text::new_inline("◷", font, size + 2.)
                 .with_color(blended_colors::text_disabled(theme, surface))
@@ -746,10 +793,7 @@ fn status_mark(
                 .finish(),
         )
         .with_background_color(if pulse {
-            ColorU {
-                a: 90,
-                ..color
-            }
+            ColorU { a: 90, ..color }
         } else {
             color
         })
@@ -848,7 +892,12 @@ fn format_clock(elapsed: Duration) -> String {
     let seconds = elapsed.as_secs();
     match seconds {
         0..3600 => format!("{}:{:02}", seconds / 60, seconds % 60),
-        _ => format!("{}:{:02}:{:02}", seconds / 3600, seconds % 3600 / 60, seconds % 60),
+        _ => format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds % 3600 / 60,
+            seconds % 60
+        ),
     }
 }
 

@@ -81,8 +81,11 @@ impl Input {
         let terminal_spacing = TerminalSettings::as_ref(app)
             .terminal_input_spacing(appearance.line_height_ratio(), app);
         column.add_child(
-            Container::new(self.render_input_box(show_vim_status, appearance, app))
-                .with_margin_top(
+            Container::new(self.with_local_agent_button_after_editor(
+                self.render_input_box(show_vim_status, appearance, app),
+                app,
+            ))
+            .with_margin_top(
                     terminal_spacing.prompt_to_editor_padding
                         * spacing::UDI_PROMPT_BOTTOM_PADDING_FACTOR,
                 )

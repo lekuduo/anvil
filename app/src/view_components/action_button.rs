@@ -47,6 +47,9 @@ pub struct ActionButton {
     icon: Option<Icon>,
     /// Optional override for icon color derived from the current theme's ANSI palette.
     icon_ansi_color: Option<AnsiColorIdentifier>,
+    /// Drawn in the icon's place, at the icon's size, when set.
+    leading: Option<Arc<LeadingElement>>,
+    foreground_ansi_color: Option<AnsiColorIdentifier>,
     /// The text of this button.
     label: Cow<'static, str>,
     /// An optional tooltip to show on hover.
@@ -94,6 +97,9 @@ pub struct ActionButton {
 }
 
 pub type ClickHandler = Box<dyn Fn(&mut EventContext) + 'static>;
+
+/// Builds an element shown before the label, given the side of the square it fills.
+pub type LeadingElement = dyn Fn(f32, &AppContext) -> Box<dyn Element> + 'static;
 
 /// Theming delegate for a button.
 pub trait ActionButtonTheme {
@@ -222,6 +228,8 @@ impl ActionButton {
             disabled: false,
             icon: None,
             icon_ansi_color: None,
+            leading: None,
+            foreground_ansi_color: None,
             label: label.into(),
             tooltip: None,
             tooltip_sublabel: None,
@@ -258,8 +266,23 @@ impl ActionButton {
     }
 
     /// Set an icon color derived from the current theme's ANSI palette.
+    /// Draws `leading` in place of the icon, for content an [`Icon`] can't express, like a picture.
+    pub fn with_leading(
+        mut self,
+        leading: impl Fn(f32, &AppContext) -> Box<dyn Element> + 'static,
+    ) -> Self {
+        self.leading = Some(Arc::new(leading));
+        self
+    }
+
     pub fn with_icon_ansi_color(mut self, icon_ansi_color: AnsiColorIdentifier) -> Self {
         self.icon_ansi_color = Some(icon_ansi_color);
+        self
+    }
+
+    /// Set text and icon colors from the theme's ANSI palette.
+    pub fn with_foreground_ansi_color(mut self, color: AnsiColorIdentifier) -> Self {
+        self.foreground_ansi_color = Some(color);
         self
     }
 
@@ -684,12 +707,22 @@ impl View for ActionButton {
             let show_hover =
                 !self.disabled && (mouse_state.is_hovered() || self.active || self.focused);
             let background = theme.background(show_hover, appearance);
-            let mut text_color = theme.text_color(show_hover, background, appearance);
+            let foreground_ansi_color = self.foreground_ansi_color.filter(|_| !self.disabled);
+            let mut text_color = foreground_ansi_color
+                .map(|ansi| {
+                    appearance
+                        .theme()
+                        .ansi_fg(ansi.to_ansi_color(&appearance.theme().terminal_colors().normal))
+                })
+                .unwrap_or_else(|| theme.text_color(show_hover, background, appearance));
 
-            if !theme.should_opt_out_of_contrast_adjustment() {
+            if foreground_ansi_color.is_some() || !theme.should_opt_out_of_contrast_adjustment() {
                 // Ensures that the action button text is always rendered with sufficient contrast.
                 // For hovered states that use a semi-transparent background, we apply the contrast adjustment using the base background.
-                if let Some(base_bg) = theme.background(false, appearance) {
+                if let Some(base_bg) = theme
+                    .background(false, appearance)
+                    .or_else(|| foreground_ansi_color.map(|_| appearance.theme().background()))
+                {
                     text_color = text_color
                         .on_background(base_bg.into_solid(), MinimumAllowedContrast::Text);
                 }
@@ -766,7 +799,16 @@ impl View for ActionButton {
                 }
             };
 
-            if let Some(icon) = self.icon {
+            if let Some(leading) = &self.leading {
+                let icon_size = self.size.icon_size(appearance, app);
+                row.add_child(
+                    ConstrainedBox::new(leading(icon_size, app))
+                        .with_width(icon_size)
+                        .with_height(icon_size)
+                        .finish(),
+                );
+                has_preceding_element = true;
+            } else if let Some(icon) = self.icon {
                 let icon_size = self.size.icon_size(appearance, app);
                 let icon_fill = self
                     .icon_ansi_color

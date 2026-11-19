@@ -1,10 +1,10 @@
 use std::collections::HashMap;
-use warp_cli::agent::Harness;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use session_sharing_protocol::common::SessionId;
 use ui_components::lightbox;
+use warp_cli::agent::Harness;
 use warp_util::path::LineAndColumnArg;
 use warpui::accessibility::AccessibilityVerbosity;
 use warpui::geometry::rect::RectF;
@@ -381,7 +381,17 @@ pub enum WorkspaceAction {
     /// Toggles the right panel. This happens as an explicit action from the user.
     ToggleRightPanel,
     /// Opens the side panel on the subagents of a local agent's conversation.
-    ShowSubagents(AIConversationId),
+    ShowSubagents {
+        conversation_id: AIConversationId,
+        /// The call of the subagent clicked, which picks the set of subagents shown.
+        action_id: String,
+    },
+    /// Opens the side panel on a saved reply.
+    ShowSavedReply {
+        id: String,
+    },
+    /// A reply was saved or unsaved, so lists of saved replies are out of date.
+    SavedRepliesChanged,
     /// Opens the code review panel (right panel) without toggling. If already open,
     /// switches to the target pane's repo. Used by vertical tabs diff stats chip.
     OpenCodeReviewPanel(PaneViewLocator),
@@ -821,6 +831,9 @@ pub enum WorkspaceAction {
         /// The index of the image to display initially.
         initial_index: usize,
     },
+    OpenTextPreview {
+        text: String,
+    },
     /// Update a single image in the currently open lightbox.
     UpdateLightboxImage {
         index: usize,
@@ -1089,7 +1102,9 @@ impl WorkspaceAction {
             | OpenWarpDrive
             | ClosePanel
             | ToggleRightPanel
-            | ShowSubagents(_)
+            | ShowSubagents { .. }
+            | ShowSavedReply { .. }
+            | SavedRepliesChanged
             | OpenCodeReviewPanel(..)
             | ToggleVerticalTabsSettingsPopup
             | SetVerticalTabsDisplayGranularity(_)
@@ -1191,6 +1206,7 @@ impl WorkspaceAction {
             | OpenOrAttachAmbientAgentConversation { .. }
             | OpenConversationTranscriptViewer { .. }
             | OpenLightbox { .. }
+            | OpenTextPreview { .. }
             | UpdateLightboxImage { .. }
             | StartAgentOnboardingTutorial(_)
             | ShowSessionConfigModal

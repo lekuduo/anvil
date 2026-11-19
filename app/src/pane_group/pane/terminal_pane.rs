@@ -99,6 +99,11 @@ pub struct TerminalPane {
     /// by the `PaneStack`, since the terminal manager is the associated data for
     /// the backing pane view.
     view: ViewHandle<TerminalPaneView>,
+
+    /// The directory the pane's shell was started in. Saved in place of the shell's own
+    /// directory until the shell has reported one, so a pane saved before its shell finished
+    /// starting is restored where it was rather than in the default directory.
+    startup_directory: Option<String>,
 }
 
 /// Returns the host terminal's `SharedSessionSource`, or `None` if it is
@@ -170,7 +175,17 @@ impl TerminalPane {
             uuid,
             pane_configuration,
             view,
+            startup_directory: None,
         }
+    }
+
+    /// Records the directory the pane's shell was started in.
+    pub(in crate::pane_group) fn with_startup_directory(
+        mut self,
+        directory: Option<&std::path::Path>,
+    ) -> Self {
+        self.startup_directory = directory.map(|path| path.to_string_lossy().into_owned());
+        self
     }
 
     /// The [`PaneView<TerminalView>`] for this pane.
@@ -541,7 +556,9 @@ impl PaneContent for TerminalPane {
 
             LeafContents::Terminal(TerminalPaneSnapshot {
                 uuid: self.uuid.clone(),
-                cwd: view.pwd_if_local(app),
+                cwd: view
+                    .pwd_if_local(app)
+                    .or_else(|| self.startup_directory.clone()),
                 is_active,
                 is_read_only: view.model.lock().is_read_only(),
                 shell_launch_data: view.shell_launch_data_if_local(app),

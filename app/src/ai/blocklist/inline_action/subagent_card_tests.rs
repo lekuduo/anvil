@@ -34,7 +34,10 @@ fn progress_is_read_from_a_subagent_calls_arguments() {
     assert_eq!(progress.kind(), Some("general-purpose"));
     assert_eq!(progress.model(), Some("claude-opus-5-5"));
     assert_eq!(progress.steps.len(), 1);
-    assert_eq!(progress.reported_duration(), Some(Duration::from_millis(5700)));
+    assert_eq!(
+        progress.reported_duration(),
+        Some(Duration::from_millis(5700))
+    );
     assert_eq!(
         progress.elapsed(SubagentState::Succeeded),
         Some(Duration::from_millis(5700))
@@ -54,6 +57,82 @@ fn a_stopped_subagent_without_a_summary_has_no_elapsed_time() {
     };
     assert_eq!(progress.elapsed(SubagentState::Interrupted), None);
     assert!(progress.elapsed(SubagentState::Running).is_some());
+}
+
+#[test]
+fn a_completed_codex_run_ignores_later_transcript_activity() {
+    let progress = SubagentProgress {
+        started_at_ms: 1000,
+        transcript_usage: Some(TranscriptUsage {
+            started_at_ms: Some(2000),
+            finished_at_ms: Some(27000),
+            last_activity_ms: Some(90000),
+            is_finished: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        progress.elapsed(SubagentState::Succeeded),
+        Some(Duration::from_secs(25))
+    );
+}
+
+#[test]
+fn the_final_response_has_its_own_timeline_interval() {
+    let progress = SubagentProgress {
+        started_at_ms: 1849,
+        finished_at_ms: Some(27396),
+        steps: vec![
+            SubagentStep {
+                tool: "exec".to_owned(),
+                title: "first command".to_owned(),
+                status: "completed".to_owned(),
+                started_at_ms: 9860,
+                finished_at_ms: Some(10387),
+            },
+            SubagentStep {
+                tool: "exec".to_owned(),
+                title: "second command".to_owned(),
+                status: "completed".to_owned(),
+                started_at_ms: 15846,
+                finished_at_ms: Some(15951),
+            },
+        ],
+        ..Default::default()
+    };
+    let span = progress.time_span(SubagentState::Succeeded).unwrap();
+    let steps = progress.timeline_steps(SubagentState::Succeeded, &span);
+    assert_eq!(steps.len(), 3);
+    assert_eq!(steps[0].started_at_ms, 1849);
+    assert_eq!(steps[1].started_at_ms, 10387);
+    assert_eq!(steps[2].tool, "reply");
+    assert_eq!(steps[2].started_at_ms, 15951);
+    assert_eq!(steps[2].finished_at_ms, Some(27396));
+    assert_eq!(progress.finished_step_count(), 2);
+}
+
+#[test]
+fn thinking_after_a_tool_is_a_live_phase_until_the_next_step() {
+    let progress = SubagentProgress {
+        started_at_ms: 1000,
+        steps: vec![SubagentStep {
+            tool: "exec".to_owned(),
+            title: "command".to_owned(),
+            status: "completed".to_owned(),
+            started_at_ms: 2000,
+            finished_at_ms: Some(3000),
+        }],
+        ..Default::default()
+    };
+    let steps = progress.timeline_steps(SubagentState::Running, &(1000..5000));
+
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].started_at_ms, 1000);
+    assert_eq!(steps[1].tool, "think");
+    assert_eq!(steps[1].started_at_ms, 3000);
+    assert_eq!(steps[1].finished_at_ms, None);
+    assert_eq!(progress.step_count(), 1);
 }
 
 #[test]

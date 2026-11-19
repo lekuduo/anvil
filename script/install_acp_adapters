@@ -17,7 +17,7 @@ if [[ "${1:-}" == "--registry" && -n "${2:-}" ]]; then
 fi
 
 if ! command -v npm >/dev/null; then
-    echo "npm is required: install Node.js 20 or later first." >&2
+    echo "npm is required: install Node.js 22 or later first." >&2
     exit 1
 fi
 

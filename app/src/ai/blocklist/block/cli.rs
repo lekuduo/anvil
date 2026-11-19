@@ -1100,7 +1100,7 @@ impl View for CLISubagentView {
                         let text_color = blended_colors::text_main(theme, theme.surface_1());
                         output_items.add_child(render_text_sections(
                             TextSectionsProps {
-                                model: self.model.as_ref(),
+                                is_restored: self.model.is_restored(),
                                 starting_text_section_index: &mut text_section_index,
                                 starting_code_section_index: &mut code_section_index,
                                 starting_table_section_index: &mut table_section_index,

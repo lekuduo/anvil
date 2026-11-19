@@ -86,10 +86,11 @@ use warpui::clipboard_utils::CLIPBOARD_IMAGE_MIME_TYPES;
 use warpui::color::ColorU;
 use warpui::elements::{
     Align, AnchorPair, ChildAnchor, Clipped, ConstrainedBox, Container, CornerRadius,
-    CrossAxisAlignment, DispatchEventResult, DropTargetData, Element, EventHandler, Flex,
+    CrossAxisAlignment, DispatchEventResult, DropTargetData, Element, EventHandler, Expanded, Flex,
     MainAxisAlignment, MainAxisSize, MouseStateHandle, OffsetPositioning, OffsetType, ParentAnchor,
     ParentElement, PositionedElementOffsetBounds, PositioningAxis, Radius, ResizableStateHandle,
-    SavePosition, SelectionHandle, Text, Wrap, XAxisAnchor, YAxisAnchor, resizable_state_handle,
+    SavePosition, SelectionHandle, Shrinkable, Text, Wrap, XAxisAnchor, YAxisAnchor,
+    resizable_state_handle,
 };
 pub use warpui::elements::{ParentElement as _, Stack};
 pub use warpui::geometry::vector::{Vector2F, vec2f};
@@ -333,6 +334,7 @@ use crate::terminal::view::{
     AIQueryRouting, CodeDiffAction, file_attach_allowed_for_shared_session,
     resolve_ai_query_routing, resolve_ambient_agent_task_id,
 };
+use crate::ui_components::avatar::{Avatar, AvatarContent};
 use crate::ui_components::blended_colors;
 use crate::ui_components::icons::Icon;
 use crate::user_config::WarpConfig;
@@ -341,6 +343,7 @@ use crate::util::bindings::{self, CustomAction, keybinding_name_to_normalized_st
 use crate::util::file::external_editor;
 use crate::util::image::MAX_IMAGE_COUNT_FOR_QUERY;
 use crate::util::truncation::truncate_from_end;
+use crate::view_components::action_button::{ActionButton, ButtonSize, SecondaryTheme};
 use crate::view_components::{DismissibleToast, ToastFlavor};
 use crate::voltron::{
     Voltron, VoltronEvent, VoltronFeatureView, VoltronFeatureViewHandle, VoltronFeatureViewMeta,
@@ -1186,6 +1189,7 @@ pub enum InputState {
 #[derive(Clone, Debug)]
 pub enum InputAction {
     FocusInputBox,
+    ChooseLocalAgent,
     CtrlR,
     CtrlD,
     Up,
@@ -1826,6 +1830,7 @@ pub struct Input {
 
     terminal_input_message_bar: ViewHandle<TerminalInputMessageBar>,
     send_failed_command_mouse_state: MouseStateHandle,
+    local_agent_button: ViewHandle<ActionButton>,
 
     agent_input_footer: ViewHandle<AgentInputFooter>,
     prompt_suggestions_view: ViewHandle<PromptSuggestionsView>,
@@ -4132,6 +4137,15 @@ impl Input {
         let completions_menu_height = *input_settings.completions_menu_height.value();
 
         let is_editor_empty = editor.as_ref(ctx).is_empty(ctx);
+        let local_agent_button = ctx.add_view(|_| {
+            ActionButton::new("Agent", SecondaryTheme)
+                .with_leading(render_agent_button_avatar)
+                .with_menu(true)
+                .with_size(ButtonSize::Small)
+                .with_tooltip("选择 Claude Code 或 Codex，进入 Agent 模式")
+                .on_click(|ctx| ctx.dispatch_typed_action(InputAction::ChooseLocalAgent))
+        });
+
         let mut input = Self {
             input_suggestions,
             suggestions_mode_model,
@@ -4163,6 +4177,7 @@ impl Input {
             universal_developer_input_button_bar,
             terminal_input_message_bar,
             send_failed_command_mouse_state: MouseStateHandle::default(),
+            local_agent_button,
             prompt_render_helper,
             prompt_type: current_prompt,
             ai_controller,
@@ -6501,12 +6516,16 @@ impl Input {
         let Some(launch) = crate::ai::acp_session::acp_launch_for(harness) else {
             return;
         };
-        self.editor.update(ctx, |editor, ctx| editor.clear_buffer(ctx));
+        self.editor
+            .update(ctx, |editor, ctx| editor.clear_buffer(ctx));
+        let initial_prompt = (!prompt.trim().is_empty()).then_some(prompt);
+        let was_prompt_autodetected =
+            initial_prompt.is_some() && self.ai_input_model.as_ref(ctx).is_ai_input_enabled();
         self.start_acp_agent(
             &launch,
-            Some(prompt),
+            initial_prompt,
             AgentViewEntryOrigin::Input {
-                was_prompt_autodetected: true,
+                was_prompt_autodetected,
             },
             ctx,
         );
@@ -11989,15 +12008,16 @@ impl Input {
         ctx: &mut ViewContext<Self>,
         content: ClipboardContent,
     ) {
+        let collapse = content.num_paths() == 0
+            && !content.has_image_data()
+            && (self.ai_input_model.as_ref(ctx).input_type().is_ai()
+                || self.agent_view_controller.as_ref(ctx).is_active()
+                || self.is_held_by_local_agent(ctx));
         let clipboard_content_str = self
             .editor
             .read(ctx, |editor, _| editor.clipboard_text_content(content));
         self.editor.update(ctx, |editor, ctx| {
-            editor.user_initiated_insert(
-                &clipboard_content_str,
-                PlainTextEditorViewAction::Paste,
-                ctx,
-            );
+            editor.paste_text(&clipboard_content_str, collapse, ctx);
         });
     }
 
@@ -17100,6 +17120,71 @@ impl Input {
         format!("status_free_input_{}", self.view_id)
     }
 
+    fn should_show_local_agent_button(&self, app: &AppContext) -> bool {
+        ChannelState::channel() == Channel::Oss
+            && !self.agent_view_controller.as_ref(app).is_active()
+            && self.shared_session_input_state.is_none()
+    }
+
+    /// The Agent button, positioned so the agent picker opens beside it.
+    fn render_local_agent_button(&self, app: &AppContext) -> Option<Box<dyn Element>> {
+        self.should_show_local_agent_button(app).then(|| {
+            SavePosition::new(
+                ChildView::new(&self.local_agent_button).finish(),
+                &self.local_agent_picker_save_position_id(app),
+            )
+            .finish()
+        })
+    }
+
+    /// Lays the Agent button out after the prompt chips, so it reads as one of them.
+    pub(super) fn with_local_agent_button_after_prompt(
+        &self,
+        prompt: Box<dyn Element>,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let Some(button) = self.render_local_agent_button(app) else {
+            return prompt;
+        };
+        Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::End)
+            .with_child(Shrinkable::new(1., prompt).finish())
+            .with_child(
+                Container::new(button)
+                    .with_margin_left(spacing::UDI_CHIP_MARGIN)
+                    .finish(),
+            )
+            .finish()
+    }
+
+    /// Lays the Agent button out at the end of the editor row, for inputs without prompt chips.
+    pub(super) fn with_local_agent_button_after_editor(
+        &self,
+        input_box: Box<dyn Element>,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let Some(button) = self.render_local_agent_button(app) else {
+            return input_box;
+        };
+        Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Start)
+            .with_child(Expanded::new(1., input_box).finish())
+            .with_child(
+                Container::new(button)
+                    .with_padding_right(*TERMINAL_VIEW_PADDING_LEFT)
+                    .finish(),
+            )
+            .finish()
+    }
+
+    pub(super) fn local_agent_picker_save_position_id(&self, app: &AppContext) -> String {
+        if self.should_show_local_agent_button(app) {
+            format!("local_agent_button_{}", self.view_id)
+        } else {
+            self.editor_save_position_id()
+        }
+    }
+
     /// Returns a reference to the universal developer input button bar, if it exists
     pub fn universal_developer_input_button_bar(
         &self,
@@ -17169,6 +17254,12 @@ impl TypedActionView for Input {
     fn handle_action(&mut self, action: &InputAction, ctx: &mut ViewContext<Self>) {
         match action {
             InputAction::FocusInputBox => self.focus_input_box(ctx),
+            InputAction::ChooseLocalAgent => {
+                if self.should_show_local_agent_button(ctx) {
+                    let prompt = self.buffer_text(ctx).trim().to_owned();
+                    ctx.emit(Event::ChooseLocalAgent { prompt });
+                }
+            }
             InputAction::Up => self.editor_up(ctx),
             InputAction::PageUp => self.editor_page_up(ctx),
             InputAction::PageDown => self.editor_page_down(ctx),
@@ -17813,6 +17904,34 @@ impl Input {
             .as_ref(app)
             .cli_display_chip_kinds(app)
     }
+}
+
+/// The user's picture for the terminal's Agent button, or a plain person icon until they pick one.
+fn render_agent_button_avatar(size: f32, app: &AppContext) -> Box<dyn Element> {
+    let appearance = Appearance::as_ref(app);
+    let theme = appearance.theme();
+    let content = match crate::user_avatar::custom_image() {
+        Some(url) => AvatarContent::Image {
+            url,
+            display_name: String::new(),
+        },
+        None => AvatarContent::Icon(Icon::User),
+    };
+    Avatar::new(
+        content,
+        UiComponentStyles {
+            width: Some(size),
+            height: Some(size),
+            // The avatar draws an initial while the picture loads, which needs a font.
+            font_family_id: Some(appearance.ui_font_family()),
+            font_size: Some(size * 0.6),
+            font_color: Some(blended_colors::text_main(theme, theme.surface_1())),
+            border_radius: Some(CornerRadius::with_all(Radius::Percentage(50.))),
+            ..Default::default()
+        },
+    )
+    .build()
+    .finish()
 }
 
 #[cfg(test)]

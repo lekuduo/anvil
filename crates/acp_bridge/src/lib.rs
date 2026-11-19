@@ -18,22 +18,21 @@
 //! extended with [`AppendToMessageContent`]. A [`Translator`] remembers which
 //! ACP messages it has already opened so it can pick the right action.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use agent_client_protocol::schema::v1::{
-    ContentBlock, PermissionOptionKind, Plan, PlanEntryStatus, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionUpdate, ToolCall, ToolCallContent,
-    ToolCallStatus, ToolCallUpdate,
+    ContentBlock, PermissionOptionKind, Plan, PlanEntryStatus, RequestPermissionOutcome,
+    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome, SessionUpdate,
+    ToolCall, ToolCallStatus, ToolCallUpdate,
 };
 use warp_multi_agent_api::call_mcp_tool_result::success;
 use warp_multi_agent_api::client_action::{
     AddMessagesToTask, AppendToMessageContent, CreateTask, UpdateTaskMessage,
 };
 use warp_multi_agent_api::message::tool_call::CallMcpTool;
-use warp_multi_agent_api::message::tool_call_result;
 use warp_multi_agent_api::message::{
     AgentOutput, AgentReasoning, Message as MessageKind, ToolCall as WarpToolCall,
-    ToolCallResult as WarpToolCallResult, UserQuery, tool_call,
+    ToolCallResult as WarpToolCallResult, UserQuery, tool_call, tool_call_result,
 };
 use warp_multi_agent_api::{
     AskUserQuestion, CallMcpToolResult, ClientAction, Message, Task, ask_user_question,
@@ -45,12 +44,18 @@ use warp_multi_agent_api::{
 mod tests;
 
 pub mod session;
+#[cfg(not(target_family = "wasm"))]
+pub mod terminal;
+pub mod tool;
 
 mod describe;
 mod subagent;
+pub use describe::describe_action;
 pub use subagent::PROGRESS_KEY as SUBAGENT_PROGRESS_KEY;
 use subagent::Subagents;
-pub use describe::describe_action;
+
+/// Identifies the current value in persisted ACP setting choices.
+pub const CURRENT_SETTING_CHOICE_SUFFIX: &str = " (current)";
 
 /// Rewrites which task an action applies to.
 ///
@@ -221,17 +226,15 @@ pub fn setting_question(
                 questions: vec![ask_user_question::Question {
                     question_id: question_id.to_owned(),
                     question: setting.name.clone(),
-                    question_type: Some(
-                        ask_user_question::question::QuestionType::MultipleChoice(
-                            ask_user_question::MultipleChoice {
-                                options,
-                                // -1 is "no recommendation" to the card.
-                                recommended_option_index: -1,
-                                is_multiselect: false,
-                                supports_other: false,
-                            },
-                        ),
-                    ),
+                    question_type: Some(ask_user_question::question::QuestionType::MultipleChoice(
+                        ask_user_question::MultipleChoice {
+                            options,
+                            // -1 is "no recommendation" to the card.
+                            recommended_option_index: -1,
+                            is_multiselect: false,
+                            supports_other: false,
+                        },
+                    )),
                 }],
             })),
         })),
@@ -296,6 +299,8 @@ pub struct Translator {
     /// tool call id. A result update names only the call it belongs to, so the
     /// translator has to remember which calls it has already rendered.
     tool_messages: HashMap<String, String>,
+    tool_calls: HashMap<String, ToolCall>,
+    terminal_history: VecDeque<(String, String, ToolCall)>,
     /// ACP option ids for permission dialogs awaiting an answer, in the order
     /// they were presented. Warp reports a choice by position, so the ids have
     /// to be kept to turn that position back into something ACP understands.
@@ -339,6 +344,8 @@ impl Translator {
             task_id,
             open_messages: HashMap::new(),
             tool_messages: HashMap::new(),
+            tool_calls: HashMap::new(),
+            terminal_history: VecDeque::new(),
             permission_options: HashMap::new(),
             subagents: Subagents::default(),
             todo_message_id: None,
@@ -472,12 +479,8 @@ impl Translator {
 
     /// Renders a newly announced tool call.
     ///
-    /// Warp's tool vocabulary is a closed set of specific tools, while ACP's is
-    /// open: a title, a kind, and free-form input. Every ACP call therefore
-    /// becomes a `CallMCPTool`, the one Warp variant that carries an arbitrary
-    /// name and JSON arguments. Mapping kinds onto Warp's specific variants
-    /// instead would claim more than ACP guarantees — an `execute` call is not
-    /// necessarily a shell command with the fields `RunShellCommand` expects.
+    /// ACP tools keep their execution identity while carrying the presentation
+    /// data needed by native views. They must not enter Warp's executor queue.
     ///
     /// A tool call interrupts prose, so any open message is closed first.
     /// Otherwise text arriving after the call would be appended above it.
@@ -487,6 +490,13 @@ impl Translator {
         let message_id = (self.next_id)();
         self.tool_messages
             .insert(call.tool_call_id.to_string(), message_id.clone());
+        self.tool_calls
+            .insert(call.tool_call_id.to_string(), call.clone());
+
+        let args = self
+            .subagents
+            .arguments(&call.tool_call_id.to_string())
+            .unwrap_or_else(|| tool::arguments(call));
 
         let message = Message {
             id: message_id,
@@ -505,29 +515,31 @@ impl Translator {
                     // unusable for everything after it, so an announcement
                     // with nothing to show yet carries an empty set rather
                     // than none.
-                    args: Some(
-                        json_to_struct(
-                            self.subagents
-                                .arguments(&call.tool_call_id.to_string())
-                                .as_ref()
-                                .or(call.raw_input.as_ref()),
-                        )
-                        .unwrap_or_default(),
-                    ),
+                    args: Some(json_to_struct(Some(&args)).unwrap_or_default()),
                     ..Default::default()
                 })),
             })),
             ..Default::default()
         };
 
-        vec![ClientAction {
+        let mut actions = vec![ClientAction {
             action: Some(client_action::Action::AddMessagesToTask(
                 AddMessagesToTask {
                     task_id: self.task_id.0.clone(),
                     messages: vec![message],
                 },
             )),
-        }]
+        }];
+        if matches!(
+            call.status,
+            ToolCallStatus::Completed | ToolCallStatus::Failed
+        ) {
+            actions.extend(self.update_tool_call(&ToolCallUpdate::new(
+                call.tool_call_id.clone(),
+                agent_client_protocol::schema::v1::ToolCallUpdateFields::new().status(call.status),
+            )));
+        }
+        actions
     }
 
     /// Renders what an update says about a tool call in flight.
@@ -543,8 +555,7 @@ impl Translator {
     /// render every tool call with no arguments at all.
     ///
     /// Outcomes only exist once the call reaches a terminal status. `Pending`
-    /// and `InProgress` describe a call that is still running and have nothing
-    /// to show.
+    /// and `InProgress` update the presentation without producing a result.
     fn update_tool_call(&mut self, update: &ToolCallUpdate) -> Vec<ClientAction> {
         // An update for a call we never saw announced has nothing to attach to.
         let tool_call_id = update.tool_call_id.to_string();
@@ -554,15 +565,23 @@ impl Translator {
 
         let mut actions = Vec::new();
 
+        let Some(call) = self.tool_calls.get_mut(&tool_call_id) else {
+            return actions;
+        };
+        let previous = call.clone();
+        call.update(update.fields.clone());
+        let call = call.clone();
+
         let subagent_args = self.subagents.is_shown(&tool_call_id).then(|| {
             self.subagents.record_own_update(&tool_call_id, update);
             self.subagents.arguments(&tool_call_id)
         });
         let args = match &subagent_args {
-            Some(args) => args.as_ref(),
-            None => update.fields.raw_input.as_ref(),
+            Some(args) => args.clone(),
+            None if call != previous => Some(tool::arguments(&call)),
+            None => None,
         };
-        if let Some(args) = json_to_struct(args) {
+        if let Some(args) = json_to_struct(args.as_ref()) {
             actions.push(update_arguments_action(
                 &self.task_id,
                 message_id,
@@ -574,12 +593,7 @@ impl Translator {
         if let Some(status @ (ToolCallStatus::Completed | ToolCallStatus::Failed)) =
             update.fields.status
         {
-            let text = update
-                .fields
-                .content
-                .as_ref()
-                .map(|content| tool_content_text(content))
-                .unwrap_or_default();
+            let text = tool::result_text(&call);
 
             let result = match status {
                 ToolCallStatus::Failed => {
@@ -619,6 +633,66 @@ impl Translator {
             });
         }
 
+        actions
+    }
+
+    pub fn terminal_ids(&self) -> HashSet<String> {
+        self.tool_calls
+            .values()
+            .chain(self.terminal_history.iter().map(|(_, _, call)| call))
+            .flat_map(|call| call.content.iter())
+            .filter_map(|content| match content {
+                tool::ToolCallContent::Terminal(terminal) => Some(terminal.terminal_id.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Persists the output of the same PTY the protocol and UI are observing.
+    pub fn terminal_output(
+        &mut self,
+        terminal_id: &str,
+        snapshot: serde_json::Value,
+    ) -> Vec<ClientAction> {
+        let mut actions = Vec::new();
+        for (id, message_id, call) in self
+            .tool_calls
+            .iter_mut()
+            .filter_map(|(id, call)| {
+                self.tool_messages
+                    .get(id)
+                    .map(|message_id| (id, message_id, call))
+            })
+            .chain(
+                self.terminal_history
+                    .iter_mut()
+                    .map(|(id, message_id, call)| (&*id, &*message_id, call)),
+            )
+        {
+            if !call.content.iter().any(|content| matches!(content, tool::ToolCallContent::Terminal(terminal) if terminal.terminal_id.to_string() == terminal_id)) {
+                continue;
+            }
+            let outputs = call
+                .meta
+                .get_or_insert_default()
+                .entry(tool::TERMINAL_OUTPUT_KEY)
+                .or_insert_with(|| serde_json::json!({}));
+            if !outputs.is_object() {
+                *outputs = serde_json::json!({});
+            }
+            if outputs.get(terminal_id) == Some(&snapshot) {
+                continue;
+            }
+            outputs[terminal_id] = snapshot.clone();
+            if let Some(args) = json_to_struct(Some(&tool::arguments(call))) {
+                actions.push(update_arguments_action(
+                    &self.task_id,
+                    message_id.clone(),
+                    id,
+                    args,
+                ));
+            }
+        }
         actions
     }
 
@@ -725,12 +799,26 @@ impl Translator {
 
     /// Emits the action that adds `content` to the given stream.
     ///
-    /// The first chunk of a stream opens a message; later chunks append to it.
-    /// Non-text content is skipped — images and resources need their own
-    /// message kinds, which this build does not map yet.
+    /// The first text chunk opens a message; other content gets a persistent
+    /// read-only card using the same presentation path as tool results.
     fn stream_text(&mut self, stream: Stream, content: &ContentBlock) -> Vec<ClientAction> {
         let ContentBlock::Text(text) = content else {
-            return Vec::new();
+            if stream == Stream::AgentThought {
+                return Vec::new();
+            }
+            let id = format!("content-{}", (self.next_id)());
+            let title = match content {
+                ContentBlock::Image(_) => "Image",
+                ContentBlock::Audio(_) => "Audio",
+                ContentBlock::ResourceLink(_) | ContentBlock::Resource(_) => "Resource",
+                ContentBlock::Text(_) => unreachable!(),
+                _ => "Content",
+            };
+            return self.open_tool_call(
+                &ToolCall::new(id, title)
+                    .status(ToolCallStatus::Completed)
+                    .content(vec![content.clone().into()]),
+            );
         };
 
         // An empty chunk would open a message with nothing in it, leaving an
@@ -830,22 +918,26 @@ impl Translator {
     fn set_todo_list(&self, message_id: String, done: &[&str], remaining: &[&str]) -> ClientAction {
         use warp_multi_agent_api::message::update_todos::Operation;
         ClientAction {
-            action: Some(client_action::Action::UpdateTaskMessage(UpdateTaskMessage {
-                task_id: self.task_id.0.clone(),
-                message: Some(Message {
-                    id: message_id,
+            action: Some(client_action::Action::UpdateTaskMessage(
+                UpdateTaskMessage {
                     task_id: self.task_id.0.clone(),
-                    message: Some(MessageKind::UpdateTodos(
-                        warp_multi_agent_api::message::UpdateTodos {
-                            operation: Some(Operation::CreateTodoList(todo_list(done, remaining))),
-                        },
-                    )),
-                    ..Default::default()
-                }),
-                mask: Some(prost_types::FieldMask {
-                    paths: vec!["update_todos".to_owned()],
-                }),
-            })),
+                    message: Some(Message {
+                        id: message_id,
+                        task_id: self.task_id.0.clone(),
+                        message: Some(MessageKind::UpdateTodos(
+                            warp_multi_agent_api::message::UpdateTodos {
+                                operation: Some(Operation::CreateTodoList(todo_list(
+                                    done, remaining,
+                                ))),
+                            },
+                        )),
+                        ..Default::default()
+                    }),
+                    mask: Some(prost_types::FieldMask {
+                        paths: vec!["update_todos".to_owned()],
+                    }),
+                },
+            )),
         }
     }
 
@@ -855,19 +947,21 @@ impl Translator {
         operation: warp_multi_agent_api::message::update_todos::Operation,
     ) -> ClientAction {
         ClientAction {
-            action: Some(client_action::Action::AddMessagesToTask(AddMessagesToTask {
-                task_id: self.task_id.0.clone(),
-                messages: vec![Message {
-                    id: message_id,
+            action: Some(client_action::Action::AddMessagesToTask(
+                AddMessagesToTask {
                     task_id: self.task_id.0.clone(),
-                    message: Some(MessageKind::UpdateTodos(
-                        warp_multi_agent_api::message::UpdateTodos {
-                            operation: Some(operation),
-                        },
-                    )),
-                    ..Default::default()
-                }],
-            })),
+                    messages: vec![Message {
+                        id: message_id,
+                        task_id: self.task_id.0.clone(),
+                        message: Some(MessageKind::UpdateTodos(
+                            warp_multi_agent_api::message::UpdateTodos {
+                                operation: Some(operation),
+                            },
+                        )),
+                        ..Default::default()
+                    }],
+                },
+            )),
         }
     }
 
@@ -898,15 +992,31 @@ impl Translator {
         )]
     }
 
-    /// Closes every open message so the next chunk starts a fresh one.    ///
+    /// Closes every open message so the next chunk starts a fresh one.
+    ///
     /// Call this when a prompt turn ends. Without it, output from the next
     /// turn would be appended to the previous turn's block.
     ///
-    /// Tool calls are forgotten too: a result arriving after the turn that
-    /// requested it has no block left to attach to.
+    /// Tool results stop at the turn boundary. Terminal snapshots keep their original message
+    /// targets so background output can still be persisted.
     pub fn end_turn(&mut self) {
         self.open_messages.clear();
+        for (id, call) in &self.tool_calls {
+            if call
+                .content
+                .iter()
+                .any(|content| matches!(content, tool::ToolCallContent::Terminal(_)))
+                && let Some(message_id) = self.tool_messages.get(id)
+            {
+                self.terminal_history
+                    .push_back((id.clone(), message_id.clone(), call.clone()));
+            }
+        }
+        while self.terminal_history.len() > 32 {
+            self.terminal_history.pop_front();
+        }
         self.tool_messages.clear();
+        self.tool_calls.clear();
         // A dialog left unanswered when the turn ended can no longer be
         // answered, and keeping its option ids would let a stale index select
         // a permission for a request the agent has stopped waiting on.
@@ -1062,30 +1172,6 @@ fn json_to_prost(value: &serde_json::Value) -> prost_types::Value {
     prost_types::Value { kind: Some(kind) }
 }
 
-/// Flattens a tool call's reported content into displayable text.
-///
-/// ACP content comes in three shapes. Plain content and terminal output are
-/// already text. A diff is not, and rendering it as a diff view needs a Warp
-/// message kind this build does not map yet, so it is summarised by the file
-/// it touches rather than dropped entirely.
-fn tool_content_text(content: &[ToolCallContent]) -> String {
-    content
-        .iter()
-        .filter_map(|item| match item {
-            ToolCallContent::Content(inner) => match &inner.content {
-                ContentBlock::Text(text) => Some(text.text.clone()),
-                _ => None,
-            },
-            ToolCallContent::Diff(diff) => Some(format!("(diff: {})", diff.path.display())),
-            ToolCallContent::Terminal(terminal) => {
-                Some(format!("(terminal: {})", terminal.terminal_id))
-            }
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// Builds the Warp message that carries `text` for `stream`.
 fn message_for(task_id: &TaskId, message_id: String, stream: Stream, text: &str) -> Message {
     let kind = match stream {
@@ -1162,7 +1248,7 @@ pub fn setting_choice_labels(setting: &session::AgentSetting) -> Vec<String> {
         .map(|choice| {
             let label = choice_label(choice);
             if choice.value == setting.current_value {
-                format!("{label} (current)")
+                format!("{label}{CURRENT_SETTING_CHOICE_SUFFIX}")
             } else {
                 label
             }

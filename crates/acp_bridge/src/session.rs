@@ -10,14 +10,17 @@
 //! turns protocol updates into [`ClientAction`]s, so the UI thread only has to
 //! apply them — it never sees an ACP type or blocks on the agent.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::schema::v1::{
-    CancelNotification, ClientCapabilities, ContentBlock, ImageContent, InitializeRequest, NewSessionRequest, PromptRequest, RequestPermissionRequest, ResourceLink,
-    ResumeSessionRequest, SessionConfigId, SessionConfigKind, SessionConfigOption,
-    SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOptions,
-    SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, TextContent,
+    CancelNotification, ClientCapabilities, ContentBlock, ImageContent, InitializeRequest,
+    NewSessionRequest, PromptRequest, RequestPermissionRequest, ResourceLink, ResumeSessionRequest,
+    SessionConfigId, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOptions, SessionId, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, TextContent,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, ConnectionTo, UntypedMessage};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -59,7 +62,13 @@ pub enum SessionEvent {
         /// advertised: "set", "clear", and for some "pause" and "resume".
         /// Empty for an agent without goals.
         goal_actions: Vec<String>,
+        /// Why the session asked to be resumed could not be, when it couldn't. This session is
+        /// then a new one, and the agent remembers nothing of the conversation before it.
+        resume_failure: Option<String>,
     },
+    /// The agent refused a prompt, with the reason it gave. The turn still ends with
+    /// [`SessionEvent::TurnEnded`], and the session stays open for the next one.
+    PromptFailed { error: String },
     /// The commands the agent answers to, as it last reported them.
     ///
     /// Agents own a command vocabulary of their own — `/model`, `/compact`
@@ -175,8 +184,13 @@ pub struct GoalSnapshot {
 /// their tool calls, so their progress cards can say what each is doing.
 fn client_capabilities() -> ClientCapabilities {
     let mut meta = serde_json::Map::new();
-    meta.insert("subagent-transcript".to_owned(), serde_json::Value::Bool(true));
-    ClientCapabilities::new().meta(meta)
+    meta.insert(
+        "subagent-transcript".to_owned(),
+        serde_json::Value::Bool(true),
+    );
+    ClientCapabilities::new()
+        .terminal(cfg!(not(target_family = "wasm")))
+        .meta(meta)
 }
 
 /// Reads a goal from the `_meta` of a session info update.
@@ -211,7 +225,8 @@ pub fn advertised_goal_actions(
 ) -> Vec<String> {
     meta.and_then(|meta| meta.get("goal"))
         .filter(|goal| {
-            goal.get("controlMethod").and_then(serde_json::Value::as_str)
+            goal.get("controlMethod")
+                .and_then(serde_json::Value::as_str)
                 == Some(GOAL_CONTROL_METHOD)
         })
         .and_then(|goal| goal.get("actions"))
@@ -230,6 +245,12 @@ const GOAL_CONTROL_METHOD: &str = "_session/goal";
 
 /// The extension method a follow-up is sent into a running turn with.
 const STEER_METHOD: &str = "_session/steering";
+
+/// Marks that no prompt is running, for the cancel task to tell a stale prompt from a live one.
+const NO_PROMPT: u64 = 0;
+
+/// When a cancel is sent again, after the first, while the prompt it targets is still running.
+const CANCEL_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
 
 /// Whether an agent's handshake says it accepts [`STEER_METHOD`].
 pub fn advertises_steering(meta: Option<&serde_json::Map<String, serde_json::Value>>) -> bool {
@@ -296,6 +317,8 @@ pub struct Session {
     /// Kept so the runtime outlives the session rather than shutting down as
     /// soon as `start` returns.
     _runtime: tokio::runtime::Runtime,
+    #[cfg(not(target_family = "wasm"))]
+    terminals: crate::terminal::TerminalHost,
 }
 
 impl Session {
@@ -344,8 +367,22 @@ impl Session {
         let (goal_tx, goal_rx) = unbounded_channel();
         let (event_tx, event_rx) = unbounded_channel();
 
+        #[cfg(not(target_family = "wasm"))]
+        let terminals = crate::terminal::TerminalHost::new(cwd.clone());
         runtime.spawn(run_session(
-            agent, cwd, task_id, resume, command_rx, cancel_rx, steer_rx, goal_rx, event_tx,
+            agent,
+            cwd,
+            task_id,
+            resume,
+            SessionChannels {
+                commands: command_rx,
+                cancels: cancel_rx,
+                steers: steer_rx,
+                goal_controls: goal_rx,
+                events: event_tx,
+                #[cfg(not(target_family = "wasm"))]
+                terminals: terminals.clone(),
+            },
         ));
 
         Ok((
@@ -355,9 +392,16 @@ impl Session {
                 steers: steer_tx,
                 goal_controls: goal_tx,
                 _runtime: runtime,
+                #[cfg(not(target_family = "wasm"))]
+                terminals,
             },
             event_rx,
         ))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn terminal(&self, id: &str) -> Option<crate::terminal::TerminalHandle> {
+        self.terminals.get(id)
     }
 
     /// Sends a command to the session.
@@ -400,22 +444,39 @@ impl Session {
     }
 }
 
+struct SessionChannels {
+    commands: UnboundedReceiver<SessionCommand>,
+    cancels: UnboundedReceiver<()>,
+    steers: UnboundedReceiver<Steer>,
+    goal_controls: UnboundedReceiver<String>,
+    events: UnboundedSender<SessionEvent>,
+    #[cfg(not(target_family = "wasm"))]
+    terminals: crate::terminal::TerminalHost,
+}
+
 /// Runs one session to completion on the background runtime.
 async fn run_session(
     agent: AcpAgent,
     cwd: std::path::PathBuf,
     task_id: TaskId,
     resume: Option<String>,
-    commands: UnboundedReceiver<SessionCommand>,
-    mut cancels: UnboundedReceiver<()>,
-    mut steers: UnboundedReceiver<Steer>,
-    mut goal_controls: UnboundedReceiver<String>,
-    events: UnboundedSender<SessionEvent>,
+    channels: SessionChannels,
 ) {
+    let SessionChannels {
+        commands,
+        mut cancels,
+        mut steers,
+        mut goal_controls,
+        events,
+        #[cfg(not(target_family = "wasm"))]
+        terminals,
+    } = channels;
     let translator = Arc::new(Mutex::new(Translator::new(task_id)));
     let commands = Arc::new(tokio::sync::Mutex::new(commands));
 
     let update_translator = Arc::clone(&translator);
+    #[cfg(not(target_family = "wasm"))]
+    let update_terminals = terminals.clone();
     let update_events = events.clone();
     let permission_translator = Arc::clone(&translator);
     let permission_events = events.clone();
@@ -425,7 +486,7 @@ async fn run_session(
     let steer_events = events.clone();
     let goal_events = events.clone();
 
-    let outcome = agent_client_protocol::Client
+    let builder = agent_client_protocol::Client
         .builder()
         .name("anvil")
         .on_receive_notification(
@@ -433,8 +494,11 @@ async fn run_session(
                 // The agent changes its own settings too — leaving plan mode
                 // when a plan is accepted, for one — and reports the result.
                 if let SessionUpdate::ConfigOptionUpdate(update) = &notification.update {
-                    let settings: Vec<_> =
-                        update.config_options.iter().filter_map(describe_setting).collect();
+                    let settings: Vec<_> = update
+                        .config_options
+                        .iter()
+                        .filter_map(describe_setting)
+                        .collect();
                     if !settings.is_empty() {
                         let _ = update_events.send(SessionEvent::SettingsAvailable { settings });
                     }
@@ -462,7 +526,24 @@ async fn run_session(
                             .collect(),
                     });
                 }
-                let actions = lock(&update_translator).translate(&notification.update);
+                let mut actions = lock(&update_translator).translate(&notification.update);
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    if matches!(
+                        &notification.update,
+                        SessionUpdate::ToolCall(_) | SessionUpdate::ToolCallUpdate(_)
+                    ) {
+                        let ids = lock(&update_translator).terminal_ids();
+                        for id in ids {
+                            if let Some(handle) = update_terminals.get(&id) {
+                                actions.extend(lock(&update_translator).terminal_output(
+                                    &id,
+                                    handle.presentation_snapshot().presentation(),
+                                ));
+                            }
+                        }
+                    }
+                }
                 if !actions.is_empty() {
                     // A send failure means the UI dropped the receiver, which
                     // is a closed session rather than a protocol error.
@@ -511,8 +592,125 @@ async fn run_session(
                 responder.respond(response)
             },
             agent_client_protocol::on_receive_request!(),
-        )
+        );
+    #[cfg(not(target_family = "wasm"))]
+    let builder = {
+        use agent_client_protocol::schema::v1::{
+            CreateTerminalRequest, CreateTerminalResponse, KillTerminalRequest,
+            KillTerminalResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
+            TerminalOutputRequest, WaitForTerminalExitRequest, WaitForTerminalExitResponse,
+        };
+        let create_host = terminals.clone();
+        let output_host = terminals.clone();
+        let kill_host = terminals.clone();
+        let release_host = terminals.clone();
+        let wait_host = terminals.clone();
+        let release_translator = translator.clone();
+        let release_events = events.clone();
+        builder
+            .on_receive_request(
+                async move |request: CreateTerminalRequest, responder, _connection| {
+                    let host = create_host.clone();
+                    let result = tokio::task::spawn_blocking(move || host.create(request))
+                        .await
+                        .map_err(|error| anyhow::anyhow!(error))
+                        .and_then(|result| result)
+                        .map(CreateTerminalResponse::new)
+                        .map_err(terminal_error);
+                    responder.respond_with_result(result)
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: TerminalOutputRequest, responder, _connection| {
+                    let result = output_host
+                        .request_terminal(
+                            &request.session_id.to_string(),
+                            &request.terminal_id.to_string(),
+                        )
+                        .map(|terminal| terminal.snapshot().response())
+                        .map_err(terminal_error);
+                    responder.respond_with_result(result)
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: KillTerminalRequest, responder, _connection| {
+                    let result = kill_host
+                        .request_terminal(
+                            &request.session_id.to_string(),
+                            &request.terminal_id.to_string(),
+                        )
+                        .and_then(|terminal| terminal.kill())
+                        .map(|()| KillTerminalResponse::new())
+                        .map_err(terminal_error);
+                    responder.respond_with_result(result)
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: WaitForTerminalExitRequest, responder, _connection| {
+                    let result = match wait_host.request_terminal(
+                        &request.session_id.to_string(),
+                        &request.terminal_id.to_string(),
+                    ) {
+                        Ok(terminal) => terminal.wait().await.map(WaitForTerminalExitResponse::new),
+                        Err(error) => Err(error),
+                    };
+                    responder.respond_with_result(result.map_err(terminal_error))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: ReleaseTerminalRequest, responder, _connection| {
+                    let id = request.terminal_id.to_string();
+                    let result =
+                        match release_host.request_terminal(&request.session_id.to_string(), &id) {
+                            Ok(terminal) => {
+                                let result = release_host.release(&id);
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    terminal.wait(),
+                                )
+                                .await;
+                                let actions = lock(&release_translator)
+                                    .terminal_output(&id, terminal.snapshot().presentation());
+                                if !actions.is_empty() {
+                                    let _ = release_events.send(SessionEvent::Actions(actions));
+                                }
+                                result.map(|()| ReleaseTerminalResponse::new())
+                            }
+                            Err(error) => Err(error),
+                        };
+                    responder.respond_with_result(result.map_err(terminal_error))
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let connection_terminals = terminals.clone();
+    let outcome = builder
         .connect_with(agent, |connection: ConnectionTo<Agent>| async move {
+            #[cfg(not(target_family = "wasm"))]
+            let _terminal_monitor = {
+                let terminals = connection_terminals.clone();
+                let translator = translator.clone();
+                let events = turn_events.clone();
+                TerminalMonitor(tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
+                    loop {
+                        interval.tick().await;
+                        for (id, snapshot) in terminals.changes() {
+                            let actions =
+                                lock(&translator).terminal_output(&id, snapshot.presentation());
+                            if !actions.is_empty() {
+                                let _ = events.send(SessionEvent::Actions(actions));
+                            }
+                        }
+                    }
+                }))
+            };
+
             let initialized = connection
                 .send_request(
                     InitializeRequest::new(ProtocolVersion::V1)
@@ -526,25 +724,46 @@ async fn run_session(
             // Resuming reuses the id the agent already knows; opening a
             // session asks it for a new one. Either way the id is reported so
             // the next run of this program can ask for the same session.
-            let (session_id, config_options) = match resume {
-                Some(session_id) => {
-                    let response = connection
+            //
+            // A session the agent can no longer resume — pruned from its storage, or an agent
+            // that doesn't resume at all — is replaced by a new one rather than ending the
+            // conversation, which would leave every later question unanswered.
+            let resumable = initialized
+                .agent_capabilities
+                .session_capabilities
+                .resume
+                .is_some();
+            let resumed = match resume {
+                Some(session_id) if resumable => Some(
+                    connection
                         .send_request(ResumeSessionRequest::new(
                             SessionId::from(session_id.clone()),
-                            cwd,
+                            cwd.clone(),
                         ))
                         .block_task()
-                        .await?;
-                    (SessionId::from(session_id), response.config_options)
-                }
-                None => {
+                        .await
+                        .map(|response| (SessionId::from(session_id), response.config_options))
+                        .map_err(|error| error.to_string()),
+                ),
+                Some(_) => Some(Err("the agent cannot resume sessions".to_owned())),
+                None => None,
+            };
+            let (session_id, config_options, resume_failure) = match resumed {
+                Some(Ok((session_id, config_options))) => (session_id, config_options, None),
+                not_resumed => {
                     let response = connection
                         .send_request(NewSessionRequest::new(cwd))
                         .block_task()
                         .await?;
-                    (response.session_id, response.config_options)
+                    (
+                        response.session_id,
+                        response.config_options,
+                        not_resumed.and_then(Result::err),
+                    )
                 }
             };
+            #[cfg(not(target_family = "wasm"))]
+            connection_terminals.bind(&session_id.to_string());
             if let Some(options) = config_options {
                 let settings: Vec<_> = options.iter().filter_map(describe_setting).collect();
                 if !settings.is_empty() {
@@ -555,16 +774,45 @@ async fn run_session(
                 session_id: session_id.to_string(),
                 steering,
                 goal_actions,
+                resume_failure,
             });
 
             // Stopping is a notification the agent acts on mid-turn, so it is
             // sent from its own task rather than waiting behind the prompt.
+            //
+            // A cancel can arrive before the agent has registered the prompt it is meant for, and
+            // an agent that misses it never ends the turn, leaving the conversation stuck. So it is
+            // sent again a little later while that same prompt is still running — never once a
+            // newer prompt has started, which the repeat would otherwise stop.
+            let running_prompt = Arc::new(AtomicU64::new(NO_PROMPT));
             let cancel_connection = connection.clone();
             let cancel_session = session_id.clone();
+            let cancel_target = running_prompt.clone();
             tokio::spawn(async move {
                 while cancels.recv().await.is_some() {
-                    let _ = cancel_connection
-                        .send_notification(CancelNotification::new(cancel_session.clone()));
+                    let send = {
+                        let connection = cancel_connection.clone();
+                        let session = cancel_session.clone();
+                        move || {
+                            let _ = connection
+                                .send_notification(CancelNotification::new(session.clone()));
+                        }
+                    };
+                    send();
+                    let target = cancel_target.load(Ordering::SeqCst);
+                    if target == NO_PROMPT {
+                        continue;
+                    }
+                    let running = cancel_target.clone();
+                    tokio::spawn(async move {
+                        for delay in CANCEL_RETRY_DELAYS {
+                            tokio::time::sleep(delay).await;
+                            if running.load(Ordering::SeqCst) != target {
+                                break;
+                            }
+                            send();
+                        }
+                    });
                 }
             });
 
@@ -582,11 +830,12 @@ async fn run_session(
                         "_meta": { "steering": { "idleBehavior": "promptRequired" } },
                     });
                     let outcome = match UntypedMessage::new(STEER_METHOD, params) {
-                        Ok(request) => match steer_connection.send_request(request).block_task().await
-                        {
-                            Ok(response) => steer_outcome(&response),
-                            Err(error) => SteerOutcome::Failed(error.to_string()),
-                        },
+                        Ok(request) => {
+                            match steer_connection.send_request(request).block_task().await {
+                                Ok(response) => steer_outcome(&response),
+                                Err(error) => SteerOutcome::Failed(error.to_string()),
+                            }
+                        }
                         Err(error) => SteerOutcome::Failed(error.to_string()),
                     };
                     let _ = steer_events.send(SessionEvent::Steered { outcome });
@@ -620,6 +869,7 @@ async fn run_session(
 
             // Prompts arrive one at a time and each runs to completion, since
             // an agent handles one turn per session at a time.
+            let mut next_prompt = NO_PROMPT;
             loop {
                 // The receiver is locked only while waiting for the next
                 // command, never while one runs. A permission request arrives
@@ -674,14 +924,37 @@ async fn run_session(
                     SessionCommand::AnswerPermission { .. } => continue,
                 };
 
-                connection
+                // A refused prompt — a usage limit, an expired login — ends that turn, not the
+                // session: the next question may well succeed, and the reason is the user's to
+                // read rather than the log's.
+                next_prompt += 1;
+                running_prompt.store(next_prompt, Ordering::SeqCst);
+                let answer = connection
                     .send_request(PromptRequest::new(
                         session_id.clone(),
                         prompt_blocks(text, attachments, accepts_images),
                     ))
                     .block_task()
-                    .await?;
+                    .await;
+                running_prompt.store(NO_PROMPT, Ordering::SeqCst);
+                if let Err(error) = answer {
+                    let _ = turn_events.send(SessionEvent::PromptFailed {
+                        error: describe_error(&error),
+                    });
+                }
 
+                #[cfg(not(target_family = "wasm"))]
+                let terminal_ids = lock(&translator).terminal_ids();
+                #[cfg(not(target_family = "wasm"))]
+                for id in terminal_ids {
+                    if let Some(terminal) = connection_terminals.get(&id) {
+                        let actions = lock(&translator)
+                            .terminal_output(&id, terminal.snapshot().presentation());
+                        if !actions.is_empty() {
+                            let _ = turn_events.send(SessionEvent::Actions(actions));
+                        }
+                    }
+                }
                 lock(&translator).end_turn();
                 let _ = turn_events.send(SessionEvent::TurnEnded);
             }
@@ -690,6 +963,8 @@ async fn run_session(
         })
         .await;
 
+    #[cfg(not(target_family = "wasm"))]
+    terminals.shutdown();
     let _ = events.send(SessionEvent::Closed {
         error: outcome.err().map(|error| error.to_string()),
     });
@@ -760,6 +1035,31 @@ async fn wait_for_answer(
     None
 }
 
+/// The most characters of an agent's error shown to the user; some attach whole payloads.
+const MAX_ERROR_CHARS: usize = 1000;
+
+/// An agent's error as the user should read it.
+///
+/// Agents often answer with a generic message and put the real cause — a usage limit, say — in
+/// the error's `data`, which the error's own rendering appends. That rendering is kept, minus
+/// `data` that only repeats the message, and capped in length.
+pub fn describe_error(error: &agent_client_protocol::Error) -> String {
+    let repeats_message = error
+        .data
+        .as_ref()
+        .and_then(|data| data.as_str())
+        .is_some_and(|data| data.trim() == error.message.trim());
+    let text = if repeats_message {
+        error.message.clone()
+    } else {
+        error.to_string()
+    };
+    match text.char_indices().nth(MAX_ERROR_CHARS) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text,
+    }
+}
+
 /// Locks the translator, treating a poisoned lock as unrecoverable.
 ///
 /// The translator is only touched by these handlers, so a poisoned lock means
@@ -790,9 +1090,10 @@ fn describe_setting(option: &SessionConfigOption) -> Option<AgentSetting> {
     };
     let choices = match &select.options {
         SessionConfigSelectOptions::Ungrouped(options) => options.iter().collect::<Vec<_>>(),
-        SessionConfigSelectOptions::Grouped(groups) => {
-            groups.iter().flat_map(|group| group.options.iter()).collect()
-        }
+        SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter()
+            .flat_map(|group| group.options.iter())
+            .collect(),
         // A shape added by a later protocol revision: there is nothing here
         // that knows how to present it, so it is left out rather than guessed.
         _ => return None,
@@ -822,4 +1123,25 @@ fn describe_setting(option: &SessionConfigOption) -> Option<AgentSetting> {
             })
             .collect(),
     })
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn terminal_error(error: anyhow::Error) -> agent_client_protocol::Error {
+    agent_client_protocol::Error::invalid_params().data(error.to_string())
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        self.terminals.shutdown();
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct TerminalMonitor(tokio::task::JoinHandle<()>);
+#[cfg(not(target_family = "wasm"))]
+impl Drop for TerminalMonitor {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }

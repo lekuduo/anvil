@@ -98,6 +98,7 @@ use crate::ai::blocklist::{BlocklistAIContextModel, InputType, PendingAttachment
 use crate::ai::predict::next_command_model::{NextCommandModel, NextCommandSuggestionState};
 use crate::appearance::Appearance;
 use crate::channel::{Channel, ChannelState};
+use crate::context_chips::display_chip::{UdiChipConfig, render_udi_chip};
 use crate::editor::RangeExt;
 use crate::editor::accept_autosuggestion_keybinding_view::AcceptAutosuggestionKeybinding;
 use crate::editor::autosuggestion_ignore_view::{AutosuggestionIgnore, AutosuggestionIgnoreEvent};
@@ -130,7 +131,7 @@ use crate::view_components::DismissibleToast;
 #[cfg(feature = "voice_input")]
 use crate::view_components::FeaturePopup;
 use crate::vim_registers::{RegisterContent, VimRegisters};
-use crate::workspace::{ToastStack, Workspace};
+use crate::workspace::{ToastStack, Workspace, WorkspaceAction};
 
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 const DEFAULT_TAB_SIZE: usize = 4;
@@ -1071,6 +1072,8 @@ pub enum EditorAction {
     Fold,
     Unfold,
     FoldSelectedRanges,
+    PreviewPastedText(usize),
+    RemovePastedText(usize),
     Undo,
     Redo,
     Focus,
@@ -1902,6 +1905,8 @@ pub struct EditorView {
 
     /// The mouse handle for the image context icon.
     image_context_button_mouse_handle: MouseStateHandle,
+
+    pasted_text_card_mouse_handles: Vec<(MouseStateHandle, MouseStateHandle)>,
 
     /// Because the AIContextMenu also contains a text editor,
     /// we need to avoid infinite recursion and selectively
@@ -3184,6 +3189,14 @@ impl EditorView {
             None
         };
 
+        let pasted_text_slots = editor_model
+            .as_ref(ctx)
+            .pasted_text_summaries(ctx)
+            .last()
+            .map_or(0, |paste| paste.index + 1);
+        let pasted_text_card_mouse_handles =
+            (0..pasted_text_slots).map(|_| Default::default()).collect();
+
         Self {
             view_id: ctx.view_id(),
             editor_model,
@@ -3253,6 +3266,7 @@ impl EditorView {
             context_model: None,
             image_context_options: ImageContextOptions::Disabled,
             image_context_button_mouse_handle: Default::default(),
+            pasted_text_card_mouse_handles,
             ai_context_menu_state,
             delegate_paste_handling: options.delegate_paste_handling,
             drag_drop_path_transformer: options.drag_drop_path_transformer,
@@ -4865,6 +4879,17 @@ impl EditorView {
                 |editor_model, ctx| {
                     editor_model.insert(text, None, ctx);
                 },
+            ),
+        );
+    }
+
+    pub fn paste_text(&mut self, text: &str, collapse: bool, ctx: &mut ViewContext<Self>) {
+        self.edit(
+            ctx,
+            Edits::new().with_update_buffer(
+                PlainTextEditorViewAction::Paste,
+                EditOrigin::UserInitiated,
+                |model, ctx| model.insert_paste(text, collapse, ctx),
             ),
         );
     }
@@ -7623,6 +7648,14 @@ impl EditorView {
         event: &EditorModelEvent,
         ctx: &mut ViewContext<Self>,
     ) {
+        let pasted_text_slots = self
+            .model()
+            .as_ref(ctx)
+            .pasted_text_summaries(ctx)
+            .last()
+            .map_or(0, |paste| paste.index + 1);
+        self.pasted_text_card_mouse_handles
+            .resize_with(pasted_text_slots, Default::default);
         match event {
             EditorModelEvent::Edited { edit_origin } => {
                 // Update the autosuggestion state after an edit.
@@ -8642,6 +8675,22 @@ impl TypedActionView for EditorView {
             Fold => self.fold(ctx),
             Unfold => self.unfold(ctx),
             FoldSelectedRanges => self.fold_selected_ranges(ctx),
+            PreviewPastedText(index) => {
+                if let Some(text) = self.model().as_ref(ctx).pasted_text(*index, ctx) {
+                    ctx.dispatch_typed_action(&WorkspaceAction::OpenTextPreview { text });
+                }
+            }
+            RemovePastedText(index) => {
+                self.edit(
+                    ctx,
+                    Edits::new().with_update_buffer(
+                        PlainTextEditorViewAction::Delete,
+                        EditOrigin::UserInitiated,
+                        |model, ctx| model.remove_pasted_text(*index, ctx),
+                    ),
+                );
+                ctx.focus_self();
+            }
             Undo => self.undo(ctx),
             Redo => self.redo(ctx),
             Focus => {
@@ -8749,11 +8798,75 @@ impl View for EditorView {
         let appearance = Appearance::as_ref(ctx);
         let text_colors = self.text_colors(appearance);
 
-        let editor_decorator_elements = self
+        let mut editor_decorator_elements = self
             .render_decorator_elements
             .as_ref()
             .map(|f| f(ctx))
             .unwrap_or_default();
+
+        let pasted_texts = self.model().as_ref(ctx).pasted_text_summaries(ctx);
+        if !pasted_texts.is_empty() {
+            let mut controls = Flex::column().with_cross_axis_alignment(CrossAxisAlignment::Start);
+            for paste in pasted_texts {
+                let Some((preview_handle, remove_handle)) =
+                    self.pasted_text_card_mouse_handles.get(paste.index)
+                else {
+                    continue;
+                };
+                let index = paste.index;
+                let label = format!(
+                    "粘贴文本 · {} 行 · {} 字符",
+                    paste.line_count, paste.character_count
+                );
+                let preview = Hoverable::new(preview_handle.clone(), |state| {
+                    render_udi_chip(
+                        UdiChipConfig::new_with_icon(
+                            icons::Icon::File,
+                            appearance
+                                .theme()
+                                .font_color(appearance.theme().surface_1())
+                                .into_solid(),
+                            label,
+                        )
+                        .with_truncate_text(false)
+                        .with_hovered(state.is_hovered()),
+                        appearance,
+                    )
+                })
+                .on_click(move |ctx, _, _| {
+                    ctx.dispatch_typed_action(EditorAction::PreviewPastedText(index))
+                })
+                .with_cursor(Cursor::PointingHand)
+                .finish();
+                let remove = icon_button(appearance, icons::Icon::X, false, remove_handle.clone())
+                    .with_tooltip_position(ButtonTooltipPosition::Above)
+                    .with_tooltip(
+                        self.render_menu_button_tooltip("移除粘贴文本".to_owned(), appearance),
+                    )
+                    .build()
+                    .on_click(move |ctx, _, _| {
+                        ctx.dispatch_typed_action(EditorAction::RemovePastedText(index))
+                    })
+                    .finish();
+                controls.add_child(
+                    Container::new(
+                        Flex::row()
+                            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                            .with_child(preview)
+                            .with_child(remove)
+                            .finish(),
+                    )
+                    .with_margin_bottom(4.)
+                    .finish(),
+                );
+            }
+            let mut top_section = Flex::column();
+            if let Some(existing) = editor_decorator_elements.top_section.take() {
+                top_section.add_child(existing);
+            }
+            editor_decorator_elements.top_section =
+                Some(top_section.with_child(controls.finish()).finish());
+        }
 
         let view_snapshot = self.snapshot(ctx);
         let scroll_state = self.into();

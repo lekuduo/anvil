@@ -669,14 +669,15 @@ impl BlocklistAIStatusBar {
             })
     }
 
-    /// Redraws once a second while a local agent's turn runs, so its elapsed time keeps counting.
+    /// Redraws four times a second while a local agent's turn runs, so its elapsed time keeps
+    /// counting and the status crab walks at the subagents panel's pace.
     fn start_local_agent_tick(&mut self, ctx: &mut ViewContext<Self>) {
         if self.local_agent_tick_handle.is_some() || !self.is_local_agent_turn_running(ctx) {
             return;
         }
         let handle = ctx.spawn(
             async move {
-                Timer::after(Duration::from_secs(1)).await;
+                Timer::after(Duration::from_millis(250)).await;
             },
             |me, _unit, ctx| {
                 me.local_agent_tick_handle = None;

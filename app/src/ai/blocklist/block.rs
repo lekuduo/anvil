@@ -8,6 +8,7 @@ pub mod model;
 pub mod number_shortcut_buttons;
 pub mod numbered_button;
 pub mod pending_user_query_block;
+mod query_preview;
 pub mod secret_redaction;
 pub mod status_bar;
 pub mod toggleable_items;
@@ -493,13 +494,14 @@ pub(super) struct AIBlockStateHandles {
 
     ask_user_question_speedbump_settings_link_handle: MouseStateHandle,
 
-    /// Mouse state handles for rating the AI block.
-    thumbs_up_handle: MouseStateHandle,
-    thumbs_down_handle: MouseStateHandle,
+    /// Mouse state handle for the save button.
+    save_reply_handle: MouseStateHandle,
 
     /// Mouse state handle for the overflow menu button
     overflow_menu_handle: MouseStateHandle,
     query_timestamp_tooltip_handle: MouseStateHandle,
+    query_preview_button_handle: MouseStateHandle,
+    query_copy_button_handle: MouseStateHandle,
 
     menu_accept_button_handle: MouseStateHandle,
     menu_reject_button_handle: MouseStateHandle,
@@ -1140,7 +1142,7 @@ pub struct AIBlock {
     ask_user_question_view: Option<ViewHandle<AskUserQuestionView>>,
 }
 
-struct EmbeddedCodeEditorView {
+pub(super) struct EmbeddedCodeEditorView {
     view: ViewHandle<CodeEditorView>,
     language: Option<ProgrammingLanguage>,
     length: usize,
@@ -2176,11 +2178,14 @@ impl AIBlock {
                         }
                         other => other.clone(),
                     };
-                    let command_text = if display_input.is_null() {
-                        format!("MCP Tool: {name}")
-                    } else {
-                        format!("MCP Tool: {name} ({display_input})")
-                    };
+                    let command_text =
+                        if let Some(call) = acp_bridge::tool::from_arguments(&display_input) {
+                            acp_bridge::tool::summary(&call)
+                        } else if display_input.is_null() {
+                            format!("MCP Tool: {name}")
+                        } else {
+                            format!("MCP Tool: {name} ({display_input})")
+                        };
                     self.handle_mcp_tool_stream_update(
                         action_id,
                         name,
@@ -3689,7 +3694,7 @@ impl AIBlock {
                 requested_mcp_tool.view.update(ctx, |view, ctx| {
                     view.apply_streamed_update(command_text, ctx);
                     view.update_mcp_tool_name(tool_name);
-                    view.update_mcp_request(mcp_args);
+                    view.update_mcp_request(mcp_args, ctx);
                     view.update_mcp_server_id(server_id);
                     view.follow_subagent(ctx);
                     ctx.notify();
@@ -3713,7 +3718,7 @@ impl AIBlock {
                     );
                     view.apply_streamed_update(command_text, ctx);
                     view.update_mcp_tool_name(tool_name);
-                    view.update_mcp_request(mcp_args);
+                    view.update_mcp_request(mcp_args, ctx);
                     view.update_mcp_server_id(server_id);
                     view.follow_subagent(ctx);
                     view
@@ -5849,6 +5854,16 @@ impl AIBlock {
     /// Gets AI output text for copying from the preceding user query until the next user query
     /// This copies all AI outputs that would be contained within one "overflow menu scope"
     pub fn get_output_text_since_preceding_user_query(&self, app: &AppContext) -> String {
+        self.output_since_preceding_user_query(app, false)
+    }
+
+    /// The reply's text as markdown, from the preceding user query to the next, without
+    /// its tool calls.
+    fn reply_markdown_since_preceding_user_query(&self, app: &AppContext) -> String {
+        self.output_since_preceding_user_query(app, true)
+    }
+
+    fn output_since_preceding_user_query(&self, app: &AppContext, text_only: bool) -> String {
         let history = BlocklistAIHistoryModel::as_ref(app);
         let current_exchange_id = self.model.exchange_id(app);
 
@@ -5898,8 +5913,11 @@ impl AIBlock {
         // Collect all AI outputs from start_idx to end_idx (exclusive)
         let mut combined_result = Vec::new();
         for exchange in exchanges.iter().take(end_idx).skip(start_idx) {
-            let formatted_output =
-                exchange.format_output_for_copy(Some(self.action_model.as_ref(app)));
+            let formatted_output = if text_only {
+                exchange.format_output_text_as_markdown()
+            } else {
+                exchange.format_output_for_copy(Some(self.action_model.as_ref(app)))
+            };
             if !formatted_output.is_empty() {
                 combined_result.push(formatted_output);
             }
@@ -6370,6 +6388,9 @@ pub enum AIBlockAction {
     /// Fork the conversation
     ForkConversation,
 
+    /// Save the reply to read again, or unsave it when it is saved.
+    ToggleSaved,
+
     /// Manually cancel sending an AI request or streaming an AI response for a requested action.
     /// View-based inline actions (`RequestedCommandView`, etc.) should be handling AI block
     /// cancellation via their own View events.
@@ -6439,6 +6460,7 @@ pub enum AIBlockAction {
     /// Copy the content from the previous user query.
     /// Note that this block may not have the user query.
     CopyQuery,
+    OpenQueryPreview,
     CopyTimestamp,
     /// Copy all AI output from the previous user query to the next user query.
     /// Note that this contains more than just this block, since from the user perspective everything after the user query appears like one block.
@@ -6584,6 +6606,25 @@ impl TypedActionView for AIBlock {
                     conversation_id: self.client_ids.conversation_id,
                 });
             }
+            AIBlockAction::ToggleSaved => {
+                let Some(exchange_id) = self.model.exchange_id(ctx) else {
+                    return;
+                };
+                let question = self.get_preceding_user_query(ctx);
+                let answer = self.reply_markdown_since_preceding_user_query(ctx);
+                crate::ai::saved_replies::toggle(crate::ai::saved_replies::SavedReply {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    exchange_id: exchange_id.to_string(),
+                    conversation_id: self.model.conversation_id(ctx).map(|id| id.to_string()),
+                    title: crate::ai::saved_replies::title_for(&question),
+                    question,
+                    answer,
+                    cwd: self.current_working_directory.clone(),
+                    saved_at_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
+                });
+                ctx.dispatch_typed_action(&WorkspaceAction::SavedRepliesChanged);
+                ctx.notify();
+            }
             AIBlockAction::ForkConversation => {
                 // Fully reset the fork button's interaction state before navigation.
                 // This avoids an immediate re-hover (and stuck tooltip) from synthetic mouse events
@@ -6605,7 +6646,7 @@ impl TypedActionView for AIBlock {
                             summarization_prompt: None,
                             initial_prompt: None,
                             destination: ForkedConversationDestination::SplitPane,
-                                                    acp_harness: None,
+                            acp_harness: None,
                         },
                     );
                 }
@@ -6980,6 +7021,29 @@ impl TypedActionView for AIBlock {
                 let prompt_text = self.get_preceding_user_query(ctx);
                 ctx.clipboard()
                     .write(ClipboardContent::plain_text(prompt_text));
+            }
+            AIBlockAction::OpenQueryPreview => {
+                let initial_query = self
+                    .model
+                    .conversation(ctx)
+                    .and_then(|conversation| conversation.initial_user_query());
+                let query = self
+                    .model
+                    .inputs_to_render(ctx)
+                    .iter()
+                    .enumerate()
+                    .find_map(|(input_index, input)| {
+                        let query = input.display_user_query(initial_query.as_ref())?;
+                        Some(query_preview::display_text(
+                            &query,
+                            self.secret_redaction_state
+                                .secrets_for_location(&TextLocation::Query { input_index }),
+                            get_secret_obfuscation_mode(ctx).is_visually_obfuscated(),
+                        ))
+                    });
+                if let Some(text) = query {
+                    ctx.dispatch_typed_action(&WorkspaceAction::OpenTextPreview { text });
+                }
             }
             AIBlockAction::CopyTimestamp => {
                 if let Some(timestamp) = self.query_sent_at(ctx) {
