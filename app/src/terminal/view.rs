@@ -830,6 +830,9 @@ pub struct BlockNotification {
     pub body: String,
 }
 
+/// How long after an agent desktop notification another of the same kind is taken as a duplicate.
+const AGENT_NOTIFICATION_DEDUPE: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// The reason for sending/discovering the notification
 #[derive(Copy, Clone, Debug, Serialize)]
 pub enum NotificationsTrigger {
@@ -2709,6 +2712,11 @@ pub struct TerminalView {
     file_link_scanning_join_handle: Option<JoinHandle<()>>,
 
     last_focus_ts: Option<NaiveDateTime>,
+    /// The kind of the last agent desktop notification sent, and when, to drop a duplicate.
+    last_agent_notification: Option<(
+        std::mem::Discriminant<NotificationsTrigger>,
+        instant::Instant,
+    )>,
     tips_completed: ModelHandle<TipsCompleted>,
 
     /// A manually managed [`PrivacySettingsSnapshot`]. We must maintain a separate snapshot of
@@ -4459,6 +4467,7 @@ impl TerminalView {
             bookmarked_blocks: Default::default(),
             file_link_scanning_join_handle: None,
             last_focus_ts: None,
+            last_agent_notification: None,
             tips_completed: resources.tips_completed.clone(),
             privacy_settings_snapshot: privacy_settings_handle.as_ref(ctx).get_snapshot(ctx),
             was_ever_visible: false,
@@ -16992,6 +17001,19 @@ impl TerminalView {
                 } else if !notification_settings.is_needs_attention_enabled {
                     return;
                 }
+                // A local agent's CLI reports through Warp's CLI agent plugin while its ACP
+                // session reports the same moment, so one event can arrive by both routes.
+                let now = instant::Instant::now();
+                let kind = std::mem::discriminant(&trigger);
+                if self
+                    .last_agent_notification
+                    .is_some_and(|(last_kind, sent_at)| {
+                        last_kind == kind && now.duration_since(sent_at) < AGENT_NOTIFICATION_DEDUPE
+                    })
+                {
+                    return;
+                }
+                self.last_agent_notification = Some((kind, now));
                 let notification_content = trigger.create_notification_content(title, description);
                 ctx.emit(Event::SendNotification(notification_content));
                 send_telemetry_from_ctx!(
