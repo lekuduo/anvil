@@ -107,7 +107,8 @@ fn acp_adapter_for(harness: Harness) -> Option<AcpAdapter> {
             bundled: "",
             agent: None,
         }),
-        Harness::Oz | Harness::Unknown => None,
+        // Pi runs only in Warp's cloud factories, which Anvil doesn't reach.
+        Harness::Pi | Harness::Oz | Harness::Unknown => None,
     }
 }
 
@@ -205,6 +206,7 @@ fn harness_title(harness: Harness) -> String {
         Harness::Codex => "Codex",
         Harness::Gemini => "Gemini",
         Harness::OpenCode => "OpenCode",
+        Harness::Pi => "Pi",
         Harness::Oz | Harness::Unknown => "Agent",
     }
     .to_owned()
@@ -291,7 +293,9 @@ pub(crate) fn is_skill_command(harness: Harness, name: &str) -> bool {
     match harness {
         Harness::Codex => name.starts_with('$'),
         Harness::Claude => !name.starts_with("mcp:") && !CLAUDE_CODE_COMMANDS.contains(&name),
-        Harness::Gemini | Harness::OpenCode | Harness::Oz | Harness::Unknown => false,
+        Harness::Gemini | Harness::OpenCode | Harness::Pi | Harness::Oz | Harness::Unknown => {
+            false
+        }
     }
 }
 
