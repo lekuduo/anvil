@@ -24,6 +24,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use warp_cli::agent::Harness;
 use warpui::{AppContext, Entity, EntityId, ModelContext, SingletonEntity};
 
+use crate::ai::agent::CancellationReason;
 use crate::ai::blocklist::ResponseStreamId;
 use crate::ai::blocklist::history_model::BlocklistAIHistoryModel;
 
@@ -293,9 +294,7 @@ pub(crate) fn is_skill_command(harness: Harness, name: &str) -> bool {
     match harness {
         Harness::Codex => name.starts_with('$'),
         Harness::Claude => !name.starts_with("mcp:") && !CLAUDE_CODE_COMMANDS.contains(&name),
-        Harness::Gemini | Harness::OpenCode | Harness::Pi | Harness::Oz | Harness::Unknown => {
-            false
-        }
+        Harness::Gemini | Harness::OpenCode | Harness::Pi | Harness::Oz | Harness::Unknown => false,
     }
 }
 
@@ -563,6 +562,8 @@ pub(crate) struct AcpSessionModel {
     /// Counts the agent's unsolicited output, so a quiet-period close can tell whether more
     /// arrived after it was scheduled.
     unsolicited_generation: u64,
+    /// Whether the user stopped the open turn, so it ends as cancelled rather than finished.
+    turn_cancelled: bool,
     /// Whether the agent accepts a follow-up into a running turn. One that
     /// does is sent questions asked mid-turn at once rather than after.
     steering: bool,
@@ -679,6 +680,7 @@ impl AcpSessionModel {
             queued_prompts: VecDeque::new(),
             unsolicited_turn: false,
             unsolicited_generation: 0,
+            turn_cancelled: false,
             steering: false,
             prompts_in_flight: 0,
             pending_steers: VecDeque::new(),
@@ -999,6 +1001,7 @@ impl AcpSessionModel {
         // to the exchange the previous turn already closed.
         self.stream_id = ResponseStreamId::for_acp_session();
         self.turn_request_id = uuid::Uuid::new_v4().to_string();
+        self.turn_cancelled = false;
         let conversation_id = self.conversation_id;
         // Read the task now for the same reason output does: a conversation
         // restored into a pane renumbers the task this session started with.
@@ -1044,8 +1047,19 @@ impl AcpSessionModel {
         self.turn_open = false;
         let conversation_id = self.conversation_id;
         let stream_id = self.stream_id.clone();
+        let cancelled = std::mem::take(&mut self.turn_cancelled);
         self.controller.update(ctx, |controller, ctx| {
-            controller.close_acp_exchange(conversation_id, &stream_id, ctx);
+            // A stopped turn ends the way a stopped native request does, so the conversation
+            // reads as cancelled rather than as having finished.
+            if cancelled {
+                controller.cancel_external_harness_turn(
+                    &stream_id,
+                    CancellationReason::ManuallyCancelled,
+                    ctx,
+                );
+            } else {
+                controller.close_acp_exchange(conversation_id, &stream_id, ctx);
+            }
         });
     }
 
@@ -1346,6 +1360,7 @@ impl AcpSessionModel {
     /// is a request for the agent to do nothing more.
     pub(crate) fn cancel(&mut self, ctx: &mut ModelContext<Self>) {
         self.queued_prompts.clear();
+        self.turn_cancelled = self.turn_open;
         for (question_id, question) in self.pending_questions.drain() {
             if let PendingQuestion::Permission { .. } = question {
                 let _ = self.session.send(SessionCommand::AnswerPermission {
