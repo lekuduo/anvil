@@ -10,6 +10,7 @@
 //! turns protocol updates into [`ClientAction`]s, so the UI thread only has to
 //! apply them — it never sees an ACP type or blocks on the agent.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,6 +25,7 @@ use agent_client_protocol::schema::v1::{
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, ConnectionTo, UntypedMessage};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 use warp_multi_agent_api::ClientAction;
 
 use crate::{TaskId, Translator};
@@ -329,6 +331,10 @@ pub struct Session {
     /// Separate again: pausing or clearing a goal is meant to take effect
     /// while the turn pursuing it runs.
     goal_controls: UnboundedSender<String>,
+    /// Where each open permission dialog waits for its answer, by question id. Answers bypass
+    /// `commands` because a dialog can open between turns, while the turn loop is reading
+    /// `commands` itself and would take the answer — or the next prompt — for its own.
+    permission_answers: PermissionAnswers,
     /// Kept so the runtime outlives the session rather than shutting down as
     /// soon as `start` returns.
     _runtime: tokio::runtime::Runtime,
@@ -381,6 +387,7 @@ impl Session {
         let (steer_tx, steer_rx) = unbounded_channel();
         let (goal_tx, goal_rx) = unbounded_channel();
         let (event_tx, event_rx) = unbounded_channel();
+        let permission_answers = PermissionAnswers::default();
 
         #[cfg(not(target_family = "wasm"))]
         let terminals = crate::terminal::TerminalHost::new(cwd.clone());
@@ -394,6 +401,7 @@ impl Session {
                 cancels: cancel_rx,
                 steers: steer_rx,
                 goal_controls: goal_rx,
+                permission_answers: permission_answers.clone(),
                 events: event_tx,
                 #[cfg(not(target_family = "wasm"))]
                 terminals: terminals.clone(),
@@ -406,6 +414,7 @@ impl Session {
                 cancels: cancel_tx,
                 steers: steer_tx,
                 goal_controls: goal_tx,
+                permission_answers,
                 _runtime: runtime,
                 #[cfg(not(target_family = "wasm"))]
                 terminals,
@@ -424,6 +433,22 @@ impl Session {
     /// Fails once the session has ended, which is how a caller learns that a
     /// prompt or an answer arrived too late to be acted on.
     pub fn send(&self, command: SessionCommand) -> anyhow::Result<()> {
+        if let SessionCommand::AnswerPermission {
+            question_id,
+            chosen_index,
+        } = command
+        {
+            // No waiter means the dialog was already resolved, or the session has ended.
+            if let Some(waiter) = self
+                .permission_answers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&question_id)
+            {
+                let _ = waiter.send(chosen_index);
+            }
+            return Ok(());
+        }
         self.commands
             .send(command)
             .map_err(|_| anyhow::anyhow!("the agent session has ended"))
@@ -459,11 +484,15 @@ impl Session {
     }
 }
 
+/// Open permission dialogs and the senders their answers go to.
+type PermissionAnswers = Arc<Mutex<HashMap<String, oneshot::Sender<usize>>>>;
+
 struct SessionChannels {
     commands: UnboundedReceiver<SessionCommand>,
     cancels: UnboundedReceiver<()>,
     steers: UnboundedReceiver<Steer>,
     goal_controls: UnboundedReceiver<String>,
+    permission_answers: PermissionAnswers,
     events: UnboundedSender<SessionEvent>,
     #[cfg(not(target_family = "wasm"))]
     terminals: crate::terminal::TerminalHost,
@@ -482,6 +511,7 @@ async fn run_session(
         mut cancels,
         mut steers,
         mut goal_controls,
+        permission_answers,
         events,
         #[cfg(not(target_family = "wasm"))]
         terminals,
@@ -495,7 +525,7 @@ async fn run_session(
     let update_events = events.clone();
     let permission_translator = Arc::clone(&translator);
     let permission_events = events.clone();
-    let permission_commands = Arc::clone(&commands);
+    let permission_waiters = Arc::clone(&permission_answers);
     let turn_events = events.clone();
     let started_events = events.clone();
     let steer_events = events.clone();
@@ -581,6 +611,12 @@ async fn run_session(
                     );
                 }
 
+                // Registered before the dialog is shown, so its answer always has somewhere to go.
+                let (answer_tx, answer_rx) = oneshot::channel();
+                permission_waiters
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(question_id.clone(), answer_tx);
                 let _ = permission_events.send(SessionEvent::PermissionRequested {
                     question_id: question_id.clone(),
                     actions,
@@ -593,7 +629,7 @@ async fn run_session(
 
                 // The agent is blocked until the user decides, so wait for the
                 // answer rather than guessing one.
-                let chosen = wait_for_answer(&permission_commands, &question_id).await;
+                let chosen = answer_rx.await.ok();
                 let response = match chosen {
                     Some(index) => {
                         lock(&permission_translator).permission_response(&question_id, index)
@@ -897,12 +933,8 @@ async fn run_session(
             // an agent handles one turn per session at a time.
             let mut next_prompt = NO_PROMPT;
             loop {
-                // The receiver is locked only while waiting for the next
-                // command, never while one runs. A permission request arrives
-                // in the middle of a prompt and reads its answer from this same
-                // receiver; holding the lock across the prompt — which a
-                // `while let` on the guard does, since its temporaries live
-                // through the loop body — leaves that answer unread forever.
+                // The receiver is locked only while waiting for the next command, never while one
+                // runs; a `while let` on the guard would hold it through the loop body.
                 let next = {
                     let mut receiver = lock_async(&commands).await;
                     receiver.recv().await
@@ -944,9 +976,7 @@ async fn run_session(
                         }
                         continue;
                     }
-                    // Answers are consumed by the permission handler. One
-                    // arriving here belongs to a dialog that is already
-                    // resolved, so there is nothing to apply it to.
+                    // `Session::send` hands answers straight to the dialog waiting on them.
                     SessionCommand::AnswerPermission { .. } => continue,
                 };
 
@@ -1051,29 +1081,6 @@ pub fn prompt_blocks(
         }
     }
     blocks
-}
-
-/// Waits for the answer to a specific dialog.
-///
-/// Commands other than the matching answer are discarded: a prompt sent while
-/// the agent is blocked cannot be delivered anyway, and an answer to a
-/// different dialog belongs to one that is already resolved.
-async fn wait_for_answer(
-    commands: &Arc<tokio::sync::Mutex<UnboundedReceiver<SessionCommand>>>,
-    question_id: &str,
-) -> Option<usize> {
-    let mut commands = commands.lock().await;
-    while let Some(command) = commands.recv().await {
-        if let SessionCommand::AnswerPermission {
-            question_id: answered,
-            chosen_index,
-        } = command
-            && answered == question_id
-        {
-            return Some(chosen_index);
-        }
-    }
-    None
 }
 
 /// The most characters of an agent's error shown to the user; some attach whole payloads.
