@@ -5,7 +5,7 @@ use ::settings::{Setting, ToggleableSetting};
 use lazy_static::lazy_static;
 use pathfinder_color::ColorU;
 use pathfinder_geometry::vector::vec2f;
-use warp_core::channel::ChannelState;
+use warp_core::channel::{Channel, ChannelState};
 use warp_core::context_flag::ContextFlag;
 use warp_core::features::FeatureFlag;
 use warp_core::ui::icons::Icon;
@@ -312,15 +312,22 @@ impl MainSettingsPageView {
             ctx.notify();
         });
 
-        let mut widgets: Vec<Box<dyn SettingsWidget<View = Self>>> = vec![
-            Box::new(AccountWidget::default()),
-            Box::new(DividerWidget {}),
-            Box::new(AvatarWidget::default()),
-        ];
+        // Anvil has no Warp account: what is left of the page is the avatar and the version.
+        let anvil = ChannelState::channel() == Channel::Oss;
+        let mut widgets: Vec<Box<dyn SettingsWidget<View = Self>>> = if anvil {
+            vec![Box::new(AvatarWidget::default())]
+        } else {
+            vec![
+                Box::new(AccountWidget::default()),
+                Box::new(DividerWidget {}),
+                Box::new(AvatarWidget::default()),
+            ]
+        };
 
-        widgets.push(Box::new(SettingsSyncWidget::default()));
-
-        widgets.push(Box::new(EarnRewardsWidget::default()));
+        if !anvil {
+            widgets.push(Box::new(SettingsSyncWidget::default()));
+            widgets.push(Box::new(EarnRewardsWidget::default()));
+        }
 
         #[cfg(not(target_family = "wasm"))]
         if IapManager::as_ref(ctx).is_enabled() {
@@ -341,9 +348,11 @@ impl MainSettingsPageView {
             widgets.push(Box::new(VersionInfoWidget::default()));
         }
 
-        widgets.push(Box::new(LogoutWidget::default()));
+        if !anvil {
+            widgets.push(Box::new(LogoutWidget::default()));
+        }
 
-        let page = PageType::new_uncategorized(widgets, Some(PageTitle::new("Account")));
+        let page = PageType::new_uncategorized(widgets, Some(PageTitle::new(if ChannelState::channel() == Channel::Oss { "Profile" } else { "Account" })));
 
         MainSettingsPageView {
             self_handle: ctx.handle(),
@@ -1132,7 +1141,7 @@ impl VersionInfoWidget {
                             color: ansi_red,
                         }),
                         Some(CallToActionContent {
-                            text: "Relaunch Warp",
+                            text: "Relaunch Anvil",
                             action: MainPageAction::Relaunch,
                         }),
                     ),
@@ -1149,28 +1158,28 @@ impl VersionInfoWidget {
                             color: faded_text_color,
                         }),
                         Some(CallToActionContent {
-                            text: "Relaunch Warp",
+                            text: "Relaunch Anvil",
                             action: MainPageAction::Relaunch,
                         }),
                     ),
                     AutoupdateStage::UnableToUpdateToNewVersion { .. } => (
                         Some(StatusContent {
-                            text: "A new version of Warp is available but can't be installed",
+                            text: "A new version of Anvil is available but can't be installed",
                             color: ansi_red,
                         }),
                         Some(CallToActionContent {
-                            text: "Update Warp manually",
+                            text: "Update Anvil manually",
                             // note: the handler for this action is a no-op
                             action: MainPageAction::DownloadUpdate,
                         }),
                     ),
                     AutoupdateStage::UnableToLaunchNewVersion { .. } => (
                         Some(StatusContent {
-                            text: "A new version of Warp is installed but can't be launched.",
+                            text: "A new version of Anvil is installed but can't be launched.",
                             color: ansi_red,
                         }),
                         Some(CallToActionContent {
-                            text: "Update Warp manually",
+                            text: "Update Anvil manually",
                             // note: the handler for this action is a no-op
                             action: MainPageAction::DownloadUpdate,
                         }),

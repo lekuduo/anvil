@@ -158,6 +158,9 @@ const SECTIONS_WITH_RENAMED_DISPLAY_LABELS: &[SettingsSection] = &[
     SettingsSection::WarpCloudAgentAPIKeys,
     // Shown as "SSH Hosts"; the slug names what the page manages.
     SettingsSection::Bastions,
+    // Anvil shows these as "Profile" and "Shell integration".
+    SettingsSection::Account,
+    SettingsSection::Warpify,
 ];
 
 #[test]

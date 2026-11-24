@@ -28,7 +28,7 @@ use settings_page::{
 use show_blocks_view::{ShowBlocksEvent, ShowBlocksView};
 use teams_page::{TeamsPageAction, TeamsPageView, TeamsPageViewEvent};
 use warp_agent_page::{WarpAgentPageAction, WarpAgentPageEvent, WarpAgentPageView};
-use warp_core::channel::ChannelState;
+use warp_core::channel::{Channel, ChannelState};
 use warp_core::context_flag::ContextFlag;
 use warp_core::features::FeatureFlag;
 use warp_core::send_telemetry_from_ctx;
@@ -347,6 +347,13 @@ use crate::util::bindings::custom_tag_to_keystroke;
 
 impl Display for SettingsSection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if ChannelState::channel() == Channel::Oss {
+            match self {
+                SettingsSection::Account => return write!(f, "Profile"),
+                SettingsSection::Warpify => return write!(f, "Shell integration"),
+                _ => {}
+            }
+        }
         match self {
             SettingsSection::BillingAndUsage => write!(f, "Billing and usage"),
             SettingsSection::Keybindings => write!(f, "Keyboard shortcuts"),
@@ -369,6 +376,36 @@ impl Display for SettingsSection {
 }
 
 impl SettingsSection {
+    /// Whether the section configures Warp's own agent or Warp's cloud services, which Anvil
+    /// neither runs nor connects to.
+    pub fn is_warp_service(self) -> bool {
+        match self {
+            SettingsSection::BillingAndUsage
+            | SettingsSection::Referrals
+            | SettingsSection::SharedBlocks
+            | SettingsSection::Teams
+            | SettingsSection::WarpDrive
+            | SettingsSection::WarpAgent
+            | SettingsSection::AgentProfiles
+            | SettingsSection::AgentMCPServers
+            | SettingsSection::Knowledge
+            | SettingsSection::CloudEnvironments
+            | SettingsSection::WarpCloudAgentAPIKeys => true,
+            SettingsSection::About
+            | SettingsSection::Account
+            | SettingsSection::Appearance
+            | SettingsSection::Features
+            | SettingsSection::Keybindings
+            | SettingsSection::Privacy
+            | SettingsSection::Scripting
+            | SettingsSection::Bastions
+            | SettingsSection::Warpify
+            | SettingsSection::ThirdPartyCLIAgents
+            | SettingsSection::CodeIndexing
+            | SettingsSection::EditorAndCodeReview => false,
+        }
+    }
+
     /// Stable identifier for this section, used everywhere the section leaves
     /// the process: the SQLite session-restore key and the
     /// `surface.settings.open --page` warpctrl vocabulary.
@@ -1472,8 +1509,38 @@ impl SettingsView {
             );
         }
 
+        if ChannelState::channel() == Channel::Oss {
+            settings_pages.retain(|page| !page.section.is_warp_service());
+            nav_items = nav_items
+                .into_iter()
+                .filter_map(|item| match item {
+                    SettingsNavItem::Page(section) => {
+                        (!section.is_warp_service()).then_some(SettingsNavItem::Page(section))
+                    }
+                    SettingsNavItem::Umbrella(umbrella) => {
+                        let subpages: Vec<_> = umbrella
+                            .subpages
+                            .into_iter()
+                            .filter(|section| !section.is_warp_service())
+                            .collect();
+                        (!subpages.is_empty()).then(|| {
+                            SettingsNavItem::Umbrella(SettingsUmbrella::new(
+                                umbrella.label,
+                                subpages,
+                            ))
+                        })
+                    }
+                })
+                .collect();
+        }
+
         let initial_page = match page {
             Some(SettingsSection::Scripting) if !FeatureFlag::WarpControlCli.is_enabled() => {
+                SettingsSection::Account
+            }
+            Some(section)
+                if ChannelState::channel() == Channel::Oss && section.is_warp_service() =>
+            {
                 SettingsSection::Account
             }
             other => other.unwrap_or_default(),
