@@ -252,6 +252,21 @@ const NO_PROMPT: u64 = 0;
 /// When a cancel is sent again, after the first, while the prompt it targets is still running.
 const CANCEL_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
 
+/// How long after the last cancel a prompt may keep running before it is abandoned.
+const CANCEL_GIVE_UP_AFTER: Duration = Duration::from_secs(3);
+
+/// Resolves once the cancel task gives up on prompt `target`; never resolves otherwise.
+async fn wait_until_abandoned(abandoned: &mut tokio::sync::watch::Receiver<u64>, target: u64) {
+    loop {
+        if *abandoned.borrow_and_update() == target {
+            return;
+        }
+        if abandoned.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Whether an agent's handshake says it accepts [`STEER_METHOD`].
 pub fn advertises_steering(meta: Option<&serde_json::Map<String, serde_json::Value>>) -> bool {
     meta.and_then(|meta| meta.get("steering"))
@@ -784,7 +799,13 @@ async fn run_session(
             // an agent that misses it never ends the turn, leaving the conversation stuck. So it is
             // sent again a little later while that same prompt is still running — never once a
             // newer prompt has started, which the repeat would otherwise stop.
+            //
+            // An agent can also ignore every cancel — one busy with a turn of its own never answers
+            // the prompt queued behind it — and prompts run one at a time, so that would block
+            // every later question too. A prompt still running a while after the last cancel is
+            // abandoned.
             let running_prompt = Arc::new(AtomicU64::new(NO_PROMPT));
+            let (abandon_prompt, abandoned_prompt) = tokio::sync::watch::channel(NO_PROMPT);
             let cancel_connection = connection.clone();
             let cancel_session = session_id.clone();
             let cancel_target = running_prompt.clone();
@@ -804,13 +825,18 @@ async fn run_session(
                         continue;
                     }
                     let running = cancel_target.clone();
+                    let abandon = abandon_prompt.clone();
                     tokio::spawn(async move {
                         for delay in CANCEL_RETRY_DELAYS {
                             tokio::time::sleep(delay).await;
                             if running.load(Ordering::SeqCst) != target {
-                                break;
+                                return;
                             }
                             send();
+                        }
+                        tokio::time::sleep(CANCEL_GIVE_UP_AFTER).await;
+                        if running.load(Ordering::SeqCst) == target {
+                            let _ = abandon.send(target);
                         }
                     });
                 }
@@ -929,18 +955,33 @@ async fn run_session(
                 // read rather than the log's.
                 next_prompt += 1;
                 running_prompt.store(next_prompt, Ordering::SeqCst);
-                let answer = connection
+                let request = connection
                     .send_request(PromptRequest::new(
                         session_id.clone(),
                         prompt_blocks(text, attachments, accepts_images),
                     ))
-                    .block_task()
-                    .await;
+                    .block_task();
+                let mut abandoned = abandoned_prompt.clone();
+                let answer = tokio::select! {
+                    answer = request => Some(answer),
+                    () = wait_until_abandoned(&mut abandoned, next_prompt) => None,
+                };
                 running_prompt.store(NO_PROMPT, Ordering::SeqCst);
-                if let Err(error) = answer {
-                    let _ = turn_events.send(SessionEvent::PromptFailed {
-                        error: describe_error(&error),
-                    });
+                match answer {
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => {
+                        let _ = turn_events.send(SessionEvent::PromptFailed {
+                            error: describe_error(&error),
+                        });
+                    }
+                    None => {
+                        let _ = turn_events.send(SessionEvent::PromptFailed {
+                            error: "The agent did not stop when asked to, so the turn was ended \
+                                    here. It may still be busy; if it does not answer the next \
+                                    question, start a new conversation."
+                                .to_owned(),
+                        });
+                    }
                 }
 
                 #[cfg(not(target_family = "wasm"))]

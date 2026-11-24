@@ -809,16 +809,19 @@ impl AcpSessionModel {
     }
 
     /// Closes an exchange holding unsolicited output once the agent has produced nothing more
-    /// for a few seconds.
+    /// for a few seconds and is not waiting on a card in it.
     fn close_unsolicited_turn_when_quiet(&mut self, ctx: &mut ModelContext<Self>) {
         self.unsolicited_generation += 1;
         let generation = self.unsolicited_generation;
         ctx.spawn(
             async { warpui::r#async::Timer::after(UNSOLICITED_TURN_QUIET).await },
             move |session, _, ctx| {
+                // An agent waiting on a permission is quiet too. Closing the exchange then would take
+                // the card with it, and the agent would wait for an answer nobody can give.
                 if session.unsolicited_turn
                     && session.unsolicited_generation == generation
                     && session.prompts_in_flight == 0
+                    && session.pending_questions.is_empty()
                 {
                     session.close_turn(ctx);
                     session.start_next_queued_turn(ctx);
@@ -1158,6 +1161,9 @@ impl AcpSessionModel {
                 }) {
                     log::warn!("could not answer the agent's permission request: {error}");
                 }
+                if self.unsolicited_turn {
+                    self.close_unsolicited_turn_when_quiet(ctx);
+                }
             }
             PendingQuestion::Setting {
                 setting_id,
@@ -1360,6 +1366,9 @@ impl AcpSessionModel {
     /// is a request for the agent to do nothing more.
     pub(crate) fn cancel(&mut self, ctx: &mut ModelContext<Self>) {
         self.queued_prompts.clear();
+        // An agent that ignores the cancel may never answer the follow-ups either, and the turn
+        // cannot close while it waits on one.
+        self.pending_steers.clear();
         self.turn_cancelled = self.turn_open;
         for (question_id, question) in self.pending_questions.drain() {
             if let PendingQuestion::Permission { .. } = question {

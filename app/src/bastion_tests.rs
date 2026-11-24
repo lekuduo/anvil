@@ -14,7 +14,11 @@ fn relay() -> Bastion {
 fn a_bastion_is_reached_through_one_shared_connection() {
     // Read back the way the shell will, since the command is quoted for it.
     let words = shell_words::split(&relay().ssh_command()).expect("a shell command");
-    assert_eq!(words[..3], ["ssh", "-o", "HostKeyAlgorithms=+ssh-rsa"]);
+    // `command` keeps the shell's ssh wrapper from turning the login into an exec request.
+    assert_eq!(
+        words[..4],
+        ["command", "ssh", "-o", "HostKeyAlgorithms=+ssh-rsa"]
+    );
     assert!(words.windows(2).any(|pair| pair == ["-o", "ControlMaster=auto"]));
     assert!(words.windows(2).any(|pair| pair == ["-o", "ControlPersist=8h"]));
     assert_eq!(words.last().map(String::as_str), Some("me@relay00.example.com"));

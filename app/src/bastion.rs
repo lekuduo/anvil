@@ -96,7 +96,9 @@ impl Bastion {
 
     /// The command a tab to this bastion runs.
     pub(crate) fn ssh_command(&self) -> String {
-        let mut words = vec!["ssh".to_owned()];
+        // `command` bypasses the bootstrap's `ssh` wrapper, which sends its setup script as a
+        // remote command; bastions accept only an interactive shell and reject the exec request.
+        let mut words = vec!["command".to_owned(), "ssh".to_owned()];
         words.extend(self.ssh_args());
         words.push(self.account());
         shell_words::join(words)
