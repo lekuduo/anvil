@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use ai::project_context::model::ProjectContextModel;
 use parking_lot::FairMutex;
+use warp_core::execution_mode::AppExecutionMode;
 use warp_core::features::FeatureFlag;
 use warp_util::local_or_remote_path::LocalOrRemotePath;
 use warpui::{
@@ -149,6 +150,11 @@ pub fn block_context_from_terminal_model(
     })
 }
 
+fn should_auto_attach_commands(mode: &AppExecutionMode) -> bool {
+    // A headless driver's terminal also runs checkout and setup commands on behalf of the platform.
+    FeatureFlag::AgentViewBlockContext.is_enabled() && !mode.is_headless()
+}
+
 impl BlocklistAIContextModel {
     /// Creates pending context state for a terminal surface.
     pub fn new(
@@ -170,7 +176,7 @@ impl BlocklistAIContextModel {
                 }) => {
                     // If AgentViewBlockContext is enabled and we're in agent view, track user-executed
                     // blocks for auto-attachment as context.
-                    if FeatureFlag::AgentViewBlockContext.is_enabled()
+                    if should_auto_attach_commands(AppExecutionMode::as_ref(ctx))
                         && me
                             .conversation_selection
                             .as_ref(ctx)
