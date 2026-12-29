@@ -116,3 +116,37 @@ fn the_agent_is_still_heard_while_it_waits_on_a_command() {
         assert!(ended.is_some(), "the turn ends once the command does");
     });
 }
+
+#[test]
+fn a_setting_changed_while_the_agent_works_reaches_it_at_once() {
+    let (session, mut events) = start_fake_agent("works_until_reconfigured.py");
+    waiter().block_on(async {
+        let started = next_event(&mut events, |event| {
+            matches!(event, SessionEvent::Started { .. })
+        })
+        .await;
+        assert!(started.is_some(), "the session starts");
+
+        session
+            .send(SessionCommand::SetSetting {
+                id: "effort".to_owned(),
+                value: "high".to_owned(),
+            })
+            .expect("the setting is sent");
+
+        // The agent ends its turn as it makes the change, so either can be heard of first.
+        let (mut changed, mut ended) = (false, false);
+        while !(changed && ended) {
+            match next_event(&mut events, |_| true).await {
+                Some(SessionEvent::SettingsAvailable { settings }) => {
+                    changed |= settings
+                        .iter()
+                        .any(|setting| setting.current_value == "high");
+                }
+                Some(SessionEvent::TurnEnded) => ended = true,
+                Some(_) => {}
+                None => panic!("the change waits for the turn to end"),
+            }
+        }
+    });
+}

@@ -10,7 +10,7 @@
 //! turns protocol updates into [`ClientAction`]s, so the UI thread only has to
 //! apply them — it never sees an ACP type or blocks on the agent.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -946,12 +946,14 @@ async fn run_session(
             // Prompts arrive one at a time and each runs to completion, since
             // an agent handles one turn per session at a time.
             let mut next_prompt = NO_PROMPT;
+            // Commands that arrived while a prompt ran and have to wait for it.
+            let mut waiting = VecDeque::new();
             loop {
                 // The receiver is locked only while waiting for the next command, never while one
                 // runs; a `while let` on the guard would hold it through the loop body.
-                let next = {
-                    let mut receiver = lock_async(&commands).await;
-                    receiver.recv().await
+                let next = match waiting.pop_front() {
+                    Some(command) => Some(command),
+                    None => lock_async(&commands).await.recv().await,
                 };
                 let Some(command) = next else {
                     break;
@@ -959,35 +961,7 @@ async fn run_session(
                 let (text, attachments) = match command {
                     SessionCommand::Prompt { text, attachments } => (text, attachments),
                     SessionCommand::SetSetting { id, value } => {
-                        // What the agent answers with is what it actually set,
-                        // which is shown instead of what was asked for. A
-                        // refusal is reported rather than ending the session.
-                        let result = connection
-                            .send_request(SetSessionConfigOptionRequest::new(
-                                session_id.clone(),
-                                SessionConfigId::from(id.clone()),
-                                SessionConfigOptionValue::value_id(value.clone()),
-                            ))
-                            .block_task()
-                            .await;
-                        match result {
-                            Ok(response) => {
-                                let settings: Vec<_> = response
-                                    .config_options
-                                    .iter()
-                                    .filter_map(describe_setting)
-                                    .collect();
-                                if !settings.is_empty() {
-                                    let _ = turn_events
-                                        .send(SessionEvent::SettingsAvailable { settings });
-                                }
-                            }
-                            Err(error) => {
-                                let _ = turn_events.send(SessionEvent::SettingFailed {
-                                    error: format!("could not set {id} to {value}: {error}"),
-                                });
-                            }
-                        }
+                        change_setting(&connection, &session_id, id, value, &turn_events).await;
                         continue;
                     }
                     // `Session::send` hands answers straight to the dialog waiting on them.
@@ -1006,9 +980,30 @@ async fn run_session(
                     ))
                     .block_task();
                 let mut abandoned = abandoned_prompt.clone();
-                let answer = tokio::select! {
-                    answer = request => Some(answer),
-                    () = wait_until_abandoned(&mut abandoned, next_prompt) => None,
+                let abandoned = wait_until_abandoned(&mut abandoned, next_prompt);
+                tokio::pin!(request, abandoned);
+                let mut accepts_commands = true;
+                let answer = loop {
+                    let command = async { lock_async(&commands).await.recv().await };
+                    tokio::select! {
+                        answer = &mut request => break Some(answer),
+                        () = &mut abandoned => break None,
+                        command = command, if accepts_commands => match command {
+                            // A turn can run for many minutes, and its model or permissions are
+                            // changed because of what it is doing now.
+                            Some(SessionCommand::SetSetting { id, value }) => {
+                                let connection = connection.clone();
+                                let session_id = session_id.clone();
+                                let events = turn_events.clone();
+                                tokio::spawn(async move {
+                                    change_setting(&connection, &session_id, id, value, &events)
+                                        .await;
+                                });
+                            }
+                            Some(command) => waiting.push_back(command),
+                            None => accepts_commands = false,
+                        },
+                    }
                 };
                 running_prompt.store(NO_PROMPT, Ordering::SeqCst);
                 match answer {
@@ -1053,6 +1048,44 @@ async fn run_session(
     let _ = events.send(SessionEvent::Closed {
         error: outcome.err().map(|error| error.to_string()),
     });
+}
+
+/// Asks the agent to change one of its settings, and reports the settings it then has.
+///
+/// Those are what it actually set, which can differ from what was asked. A refusal is reported
+/// rather than ending the session.
+async fn change_setting(
+    connection: &ConnectionTo<Agent>,
+    session_id: &SessionId,
+    id: String,
+    value: String,
+    events: &UnboundedSender<SessionEvent>,
+) {
+    let result = connection
+        .send_request(SetSessionConfigOptionRequest::new(
+            session_id.clone(),
+            SessionConfigId::from(id.clone()),
+            SessionConfigOptionValue::value_id(value.clone()),
+        ))
+        .block_task()
+        .await;
+    match result {
+        Ok(response) => {
+            let settings: Vec<_> = response
+                .config_options
+                .iter()
+                .filter_map(describe_setting)
+                .collect();
+            if !settings.is_empty() {
+                let _ = events.send(SessionEvent::SettingsAvailable { settings });
+            }
+        }
+        Err(error) => {
+            let _ = events.send(SessionEvent::SettingFailed {
+                error: format!("could not set {id} to {value}: {error}"),
+            });
+        }
+    }
 }
 
 /// The content of a prompt: the text, then each attachment.
