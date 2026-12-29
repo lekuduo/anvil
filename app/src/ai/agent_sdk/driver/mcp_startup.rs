@@ -1576,7 +1576,9 @@ fn computer_use_model_family(harness: Harness) -> Option<&'static str> {
         // Gemini only reads MCP servers from settings files that outlive the run, which would
         // leave it in control of the computer after the run ends.
         Harness::Gemini => None,
-        Harness::Oz | Harness::OpenCode | Harness::Pi | Harness::Unknown => None,
+        Harness::Oz | Harness::OpenCode | Harness::Pi | Harness::Antigravity | Harness::Unknown => {
+            None
+        }
     }
 }
 

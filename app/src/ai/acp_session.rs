@@ -38,10 +38,12 @@ mod tests;
 /// into ACP. Most ship as npm packages that bundle a copy of the agent they
 /// adapt, which is why the agent already on the machine matters here.
 struct AcpAdapter {
-    /// Executable to look for on `PATH`.
-    binary: &'static str,
-    /// npm package this adapter is published as.
-    package: &'static str,
+    /// Executables to look for on `PATH`, preferred first.
+    binaries: &'static [&'static str],
+    /// What makes the executable speak ACP, when it does more than that.
+    args: &'static [&'static str],
+    /// npm package this adapter is published as, if it is on npm.
+    package: Option<&'static str>,
     /// Where the bundled copy lives, relative to the adapter directory.
     bundled: &'static str,
     /// The agent CLI the adapter drives, if it drives a separate one.
@@ -76,8 +78,9 @@ pub(crate) struct AcpLaunch {
 fn acp_adapter_for(harness: Harness) -> Option<AcpAdapter> {
     match harness {
         Harness::Claude => Some(AcpAdapter {
-            binary: "claude-agent-acp",
-            package: "@agentclientprotocol/claude-agent-acp",
+            binaries: &["claude-agent-acp"],
+            args: &[],
+            package: Some("@agentclientprotocol/claude-agent-acp"),
             bundled: "@agentclientprotocol/claude-agent-acp/dist/index.js",
             agent: Some(AdaptedAgent {
                 binary: "claude",
@@ -85,31 +88,36 @@ fn acp_adapter_for(harness: Harness) -> Option<AcpAdapter> {
             }),
         }),
         Harness::Codex => Some(AcpAdapter {
-            binary: "codex-acp",
-            package: "@agentclientprotocol/codex-acp",
+            binaries: &["codex-acp"],
+            args: &[],
+            package: Some("@agentclientprotocol/codex-acp"),
             bundled: "@agentclientprotocol/codex-acp/dist/index.js",
             agent: Some(AdaptedAgent {
                 binary: "codex",
                 path_var: "CODEX_PATH",
             }),
         }),
-        // Gemini CLI and OpenCode implement ACP themselves rather than
+        // Gemini CLI and Antigravity implement ACP themselves rather than
         // through an adapter, so there is no separate agent to point at.
         Harness::Gemini => Some(AcpAdapter {
-            binary: "gemini",
-            package: "@google/gemini-cli",
+            binaries: &["gemini"],
+            args: &["--experimental-acp"],
+            package: Some("@google/gemini-cli"),
             // Ships no bundled copy; it speaks the protocol itself.
             bundled: "",
             agent: None,
         }),
-        Harness::OpenCode => Some(AcpAdapter {
-            binary: "opencode",
-            package: "opencode-ai",
+        Harness::Antigravity => Some(AcpAdapter {
+            // Installers name the command `agy`. `antigravity` is what Google's archive calls it,
+            // and may also be the desktop editor's launcher, so it comes second.
+            binaries: &["agy", "antigravity"],
+            args: &["acp"],
+            package: None,
             bundled: "",
             agent: None,
         }),
         // Pi runs only in Warp's cloud factories, which Anvil doesn't reach.
-        Harness::Pi | Harness::Oz | Harness::Unknown => None,
+        Harness::OpenCode | Harness::Pi | Harness::Oz | Harness::Unknown => None,
     }
 }
 
@@ -178,9 +186,20 @@ pub(crate) fn acp_launch_for(harness: Harness) -> Option<AcpLaunch> {
         });
     }
 
-    if let Some(path) = resolve_local_executable(adapter.binary) {
+    let installed_adapter = adapter
+        .binaries
+        .iter()
+        .find_map(|binary| resolve_local_executable(binary));
+    // One that is neither installed nor on npm is still launched by name, so that the conversation
+    // says it could not be started and how to install it.
+    let program = match adapter.package {
+        Some(_) => installed_adapter,
+        None => installed_adapter.or_else(|| adapter.binaries.first().map(|name| name.to_string())),
+    };
+    if let Some(program) = program {
+        let command = std::iter::once(program.as_str()).chain(adapter.args.iter().copied());
         return Some(AcpLaunch {
-            command: path,
+            command: shell_words::join(command),
             env,
             title,
             harness,
@@ -192,8 +211,10 @@ pub(crate) fn acp_launch_for(harness: Harness) -> Option<AcpLaunch> {
     } else {
         ""
     };
+    let package = adapter.package?;
+    let args: String = adapter.args.iter().map(|arg| format!(" {arg}")).collect();
     Some(AcpLaunch {
-        command: format!("npx --yes {omit_bundled_agent}{}", adapter.package),
+        command: format!("npx --yes {omit_bundled_agent}{package}{args}"),
         env,
         title,
         harness,
@@ -207,10 +228,67 @@ fn harness_title(harness: Harness) -> String {
         Harness::Codex => "Codex",
         Harness::Gemini => "Gemini",
         Harness::OpenCode => "OpenCode",
+        Harness::Antigravity => "Antigravity",
         Harness::Pi => "Pi",
         Harness::Oz | Harness::Unknown => "Agent",
     }
     .to_owned()
+}
+
+/// Whether the CLI `harness` runs on is on this machine. Taken to be until the login shell's `PATH`
+/// is known, since without it one that is installed can go unfound.
+pub(crate) fn is_installed(harness: Harness) -> bool {
+    let Some(adapter) = acp_adapter_for(harness) else {
+        return false;
+    };
+    if login_path().is_none() {
+        return true;
+    }
+    match &adapter.agent {
+        Some(agent) => resolve_local_executable(agent.binary).is_some(),
+        None => adapter
+            .binaries
+            .iter()
+            .any(|binary| resolve_local_executable(binary).is_some()),
+    }
+}
+
+/// The shell command that installs the CLI `harness` runs on.
+pub(crate) fn install_command(harness: Harness) -> Option<&'static str> {
+    match harness {
+        Harness::Claude => Some("npm install -g @anthropic-ai/claude-code"),
+        Harness::Codex => Some("npm install -g @openai/codex"),
+        Harness::Antigravity => Some("brew install --cask antigravity-cli && agy login"),
+        Harness::Gemini | Harness::OpenCode | Harness::Pi | Harness::Oz | Harness::Unknown => None,
+    }
+}
+
+/// What the user can do about `error`, which ended `harness`'s session before it opened.
+fn startup_hint(harness: Harness, error: &str) -> Option<&'static str> {
+    match harness {
+        Harness::Antigravity if error.contains("Authentication required") => {
+            Some("Run `agy login` in a terminal, then start the agent again.")
+        }
+        Harness::Antigravity
+            if acp_adapter_for(harness)?
+                .binaries
+                .iter()
+                .all(|binary| resolve_local_executable(binary).is_none()) =>
+        {
+            Some(
+                "Antigravity CLI is not installed. Run `brew install --cask antigravity-cli` and \
+                 `agy login` in a terminal, then start the agent again.",
+            )
+        }
+        Harness::Antigravity
+        | Harness::Claude
+        | Harness::Codex
+        | Harness::Gemini
+        | Harness::OpenCode
+        | Harness::Pi
+        | Harness::Oz
+        | Harness::Unknown => None,
+    }
 }
 
 /// The goal action `text` asks for that takes effect at once — `/goal pause`
@@ -294,7 +372,12 @@ pub(crate) fn is_skill_command(harness: Harness, name: &str) -> bool {
     match harness {
         Harness::Codex => name.starts_with('$'),
         Harness::Claude => !name.starts_with("mcp:") && !CLAUDE_CODE_COMMANDS.contains(&name),
-        Harness::Gemini | Harness::OpenCode | Harness::Pi | Harness::Oz | Harness::Unknown => false,
+        Harness::Gemini
+        | Harness::Antigravity
+        | Harness::OpenCode
+        | Harness::Pi
+        | Harness::Oz
+        | Harness::Unknown => false,
     }
 }
 
@@ -317,6 +400,7 @@ fn title_from_question(current: &str, question: &str) -> Option<String> {
         Harness::Claude,
         Harness::Codex,
         Harness::Gemini,
+        Harness::Antigravity,
         Harness::OpenCode,
     ]
     .into_iter()
@@ -1675,9 +1759,14 @@ impl AcpSessionModel {
                     // Otherwise the conversation just goes quiet, and every later question
                     // waits on an agent that is gone.
                     if let Some(task_id) = self.current_task_id(ctx) {
+                        let hint = (!self.started)
+                            .then(|| startup_hint(self.harness, &error))
+                            .flatten()
+                            .map(|hint| format!("\n\n{hint}"))
+                            .unwrap_or_default();
                         let actions = acp_bridge::status_message(
                             &task_id,
-                            &format!("The agent session ended: {error}"),
+                            &format!("The agent session ended: {error}{hint}"),
                         );
                         self.apply_actions(actions, ctx);
                     }

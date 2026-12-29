@@ -329,6 +329,7 @@ fn continuation_ui_state_for_harness_and_access(
             AIAgentHarness::ClaudeCode
             | AIAgentHarness::Gemini
             | AIAgentHarness::Pi
+            | AIAgentHarness::Antigravity
             | AIAgentHarness::Codex,
             ConversationAccess::Edit,
         ) => Ok(CloudConversationContinuationUiState::Tombstone {
@@ -338,6 +339,7 @@ fn continuation_ui_state_for_harness_and_access(
             AIAgentHarness::ClaudeCode
             | AIAgentHarness::Gemini
             | AIAgentHarness::Pi
+            | AIAgentHarness::Antigravity
             | AIAgentHarness::Codex,
             ConversationAccess::ViewOnly,
         ) => Ok(CloudConversationContinuationUiState::Tombstone { cta: None }),
@@ -470,6 +472,7 @@ fn task_harness(task: &AmbientAgentTask) -> AIAgentHarness {
         Harness::Claude => AIAgentHarness::ClaudeCode,
         Harness::Gemini => AIAgentHarness::Gemini,
         Harness::Pi => AIAgentHarness::Pi,
+        Harness::Antigravity => AIAgentHarness::Antigravity,
         Harness::Codex => AIAgentHarness::Codex,
         Harness::OpenCode | Harness::Unknown => AIAgentHarness::Unknown,
     }

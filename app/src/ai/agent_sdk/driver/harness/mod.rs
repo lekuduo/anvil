@@ -376,7 +376,7 @@ impl fmt::Debug for HarnessKind {
 /// a CLI agent block in the terminal.
 pub(crate) fn renders_natively(harness: Harness, transport: HarnessTransport) -> bool {
     match (harness, transport) {
-        (Harness::Oz | Harness::Pi, _) => true,
+        (Harness::Oz | Harness::Pi | Harness::Antigravity, _) => true,
         (
             Harness::Claude
             | Harness::Codex
@@ -402,7 +402,7 @@ pub(crate) fn renders_natively(harness: Harness, transport: HarnessTransport) ->
 /// transport at all, so it is `None` too; [`harness_kind`] never consults the option for it.
 pub(crate) fn fixed_transport(harness: Harness) -> Option<HarnessTransport> {
     match harness {
-        Harness::Pi => Some(HarnessTransport::Acp),
+        Harness::Pi | Harness::Antigravity => Some(HarnessTransport::Acp),
         Harness::Oz
         | Harness::Claude
         | Harness::Codex
@@ -432,7 +432,7 @@ pub(crate) fn harness_kind(
             Harness::Codex => Ok(HarnessKind::ThirdParty(Box::new(CodexHarness))),
             Harness::OpenCode => Ok(HarnessKind::Unsupported(Harness::OpenCode)),
             Harness::Gemini => Ok(HarnessKind::ThirdParty(Box::new(GeminiHarness))),
-            Harness::Oz | Harness::Pi | Harness::Unknown => {
+            Harness::Oz | Harness::Pi | Harness::Antigravity | Harness::Unknown => {
                 Err(AgentDriverError::InvalidRuntimeState)
             }
         },
@@ -554,7 +554,7 @@ pub(crate) fn apply_transport_fallback(
 
 fn acp_harness_kind(harness: Harness) -> Result<HarnessKind, AgentDriverError> {
     match harness {
-        Harness::Claude | Harness::Codex | Harness::Gemini | Harness::Pi => {
+        Harness::Claude | Harness::Codex | Harness::Gemini | Harness::Pi | Harness::Antigravity => {
             Ok(HarnessKind::ThirdParty(Box::new(AcpHarness::new(harness)?)))
         }
         Harness::Oz | Harness::OpenCode | Harness::Unknown => {
@@ -574,7 +574,7 @@ fn install_docs_url(harness: Harness) -> Option<&'static str> {
         Harness::Codex => Some("https://developers.openai.com/codex/cli"),
         Harness::Gemini => Some("https://geminicli.com/"),
         Harness::Pi => Some("https://github.com/svkozak/pi-acp#install"),
-        Harness::Oz | Harness::OpenCode | Harness::Unknown => None,
+        Harness::Oz | Harness::OpenCode | Harness::Antigravity | Harness::Unknown => None,
     }
 }
 
@@ -815,7 +815,12 @@ pub(crate) fn harness_env_vars(
             return Ok((env_vars, Some(dir)));
         }
         (
-            Harness::Oz | Harness::OpenCode | Harness::Gemini | Harness::Codex | Harness::Unknown,
+            Harness::Oz
+            | Harness::OpenCode
+            | Harness::Gemini
+            | Harness::Codex
+            | Harness::Antigravity
+            | Harness::Unknown,
             _,
         ) => {}
     }

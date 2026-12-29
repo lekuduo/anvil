@@ -51,7 +51,7 @@ pub static ACP_AGENT: LazyLock<StaticCommand> = LazyLock::new(|| StaticCommand {
     // three-key chord. The argument names which harness to start.
     argument: Some(
         Argument::optional()
-            .with_hint_text("claude, codex, gemini, opencode")
+            .with_hint_text("claude, codex, antigravity")
             .with_execute_on_selection(),
     ),
 });
@@ -69,7 +69,7 @@ pub static ACP_FORK: LazyLock<StaticCommand> = LazyLock::new(|| StaticCommand {
     auto_enter_ai_mode: false,
     argument: Some(
         Argument::optional()
-            .with_hint_text("claude, codex, gemini, opencode")
+            .with_hint_text("claude, codex, antigravity")
             .with_execute_on_selection(),
     ),
 });

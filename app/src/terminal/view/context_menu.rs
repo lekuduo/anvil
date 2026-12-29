@@ -563,10 +563,19 @@ impl TerminalView {
                         input.start_local_agent_with_prompt(harness, prompt, ctx);
                     });
                 }
-                LocalAgentPickerEvent::Dismissed { by_escape: true } => {
+                LocalAgentPickerEvent::Install { command } => {
+                    let command = *command;
+                    me.input.update(ctx, |input, ctx| {
+                        input.replace_buffer_content(command, ctx);
+                    });
+                    me.redetermine_global_focus(ctx);
+                }
+                LocalAgentPickerEvent::Dismissed { return_focus: true } => {
                     me.redetermine_global_focus(ctx)
                 }
-                LocalAgentPickerEvent::Dismissed { by_escape: false } => {}
+                LocalAgentPickerEvent::Dismissed {
+                    return_focus: false,
+                } => {}
             }
             ctx.notify();
         });
@@ -634,14 +643,14 @@ pub(super) fn remember_local_agent(harness: Harness, app: &AppContext) {
 ///
 /// Forking is where a conversation can change hands — the point of one is
 /// often to ask a different agent — so the choice is named rather than
-/// assumed. Only the harnesses this build ships an adapter for are offered,
-/// since the others would fail at the point of starting.
+/// assumed. These are the agents the picker for a new conversation offers too.
 fn fork_harness_menu_items(
     conversation_id: AIConversationId,
 ) -> Vec<MenuItem<TerminalAction>> {
     [
         (Harness::Claude, "Fork with Claude Code"),
         (Harness::Codex, "Fork with Codex"),
+        (Harness::Antigravity, "Fork with Antigravity"),
     ]
     .into_iter()
     .map(|(acp_harness, label)| {

@@ -4968,6 +4968,7 @@ pub enum AIAgentHarness {
     ClaudeCode,
     Gemini,
     Pi,
+    Antigravity,
     Codex,
     Unknown,
 }

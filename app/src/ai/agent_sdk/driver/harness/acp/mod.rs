@@ -169,7 +169,7 @@ impl AcpHarness {
             (Harness::Claude | Harness::Oz | Harness::OpenCode | Harness::Unknown, _) => {
                 system_prompt
             }
-            (Harness::Codex | Harness::Gemini | Harness::Pi, _) => None,
+            (Harness::Codex | Harness::Gemini | Harness::Pi | Harness::Antigravity, _) => None,
         };
         [
             resumption_prompt,
@@ -260,7 +260,7 @@ impl AcpHarness {
                     factory_repository_contract,
                 )
             }
-            Harness::Oz | Harness::OpenCode | Harness::Unknown => Ok(()),
+            Harness::Antigravity | Harness::Oz | Harness::OpenCode | Harness::Unknown => Ok(()),
         }
     }
 }
@@ -277,6 +277,7 @@ impl ThirdPartyHarness for AcpHarness {
             Harness::Claude => CLIAgent::Claude,
             Harness::Codex => CLIAgent::Codex,
             Harness::Gemini => CLIAgent::Gemini,
+            Harness::Antigravity => CLIAgent::Antigravity,
             Harness::Pi | Harness::Oz | Harness::OpenCode | Harness::Unknown => CLIAgent::Unknown,
         }
     }
@@ -1017,6 +1018,7 @@ impl HarnessRunner for AcpHarnessRunner {
                 Harness::Claude
                 | Harness::Codex
                 | Harness::Gemini
+                | Harness::Antigravity
                 | Harness::Oz
                 | Harness::OpenCode
                 | Harness::Unknown => None,

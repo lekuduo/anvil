@@ -1,21 +1,23 @@
 # Anvil
 
 Anvil is a fork of [Warp](https://github.com/warpdotdev/warp)'s open-source terminal that runs
-**Claude Code** and **Codex** as local agents, rendered natively in Warp's agent view.
+**Claude Code**, **Codex** and **Google Antigravity** as local agents, rendered natively in Warp's
+agent view.
 
 It talks to the agents over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP). There
-is no Warp account and no Warp cloud: everything runs on your machine, against the `claude` and
-`codex` CLIs you already have, with your own credentials. Warp's cloud-only features are hidden or
+is no Warp account and no Warp cloud: everything runs on your machine, against the `claude`,
+`codex` and `agy` CLIs you already have, with your own credentials. Warp's cloud-only features are hidden or
 repurposed for the local agents.
 
-> 中文简介：Anvil 是 Warp 开源客户端的一个分支，把 Claude Code 和 Codex 作为本地 ACP agent 接入，
-> 用 Warp 原生的 agent 界面渲染。不依赖 Warp 账号和云服务，直接使用本机已安装的 `claude` / `codex`。
+> 中文简介：Anvil 是 Warp 开源客户端的一个分支，把 Claude Code、Codex 和 Google Antigravity 作为本地 ACP agent 接入，
+> 用 Warp 原生的 agent 界面渲染。不依赖 Warp 账号和云服务，直接使用本机已安装的 `claude` / `codex` / `agy`。
 
 ## Features
 
 **Starting an agent**
 
-- `/acp claude` and `/acp codex` start a local agent in the current terminal's directory.
+- `/acp claude`, `/acp codex` and `/acp antigravity` start a local agent in the current terminal's
+  directory.
 - The avatar button beside the prompt opens the same choice with a click.
 - Natural language typed into the terminal — English or Chinese, Japanese, Korean — is offered to an
   agent instead of the shell. If a sentence slips through and the shell reports "command not found",
@@ -43,7 +45,7 @@ repurposed for the local agents.
 **Conversations**
 
 - Conversations are kept, named after their first question, and reopened where the agent left off.
-- Any conversation can be forked, and its fork carried on by either agent.
+- Any conversation can be forked, and its fork carried on by any of the agents.
 
 **Terminal extras**
 
@@ -59,6 +61,7 @@ repurposed for the local agents.
 - At least one agent CLI, installed and logged in:
   - [Claude Code](https://docs.anthropic.com/en/docs/claude-code): `npm install -g @anthropic-ai/claude-code`, then run `claude` once to sign in
   - [Codex](https://github.com/openai/codex): `brew install codex` or `npm install -g @openai/codex`, then run `codex` once to sign in
+  - [Antigravity CLI](https://antigravity.google/product/antigravity-cli) 1.5.0 or later: `brew install --cask antigravity-cli`, then run `agy login`
 
 ## Installing a prebuilt package
 
@@ -112,8 +115,9 @@ To build the release app and DMG for Apple silicon:
 In any terminal tab, type:
 
 ```
-/acp claude      # Claude Code
-/acp codex       # Codex
+/acp claude         # Claude Code
+/acp codex          # Codex
+/acp antigravity    # Google Antigravity
 ```
 
 or click the avatar button beside the prompt, or just type your request in plain language.

@@ -164,6 +164,7 @@ use crate::ai::ambient_agents::AmbientAgentTaskId;
 use crate::ai::ambient_agents::telemetry::HandoffEntryPoint;
 use crate::ai::attachment_utils::MAX_ATTACHMENT_SIZE_BYTES;
 use crate::ai::block_context::BlockContext;
+use crate::ai::blocklist::agent_view::agent_input_footer::AgentInputButtonTheme;
 use crate::ai::blocklist::agent_view::shortcuts::AgentShortcutViewModel;
 use crate::ai::blocklist::agent_view::{
     AgentInputFooter, AgentInputFooterEvent, AgentViewController, AgentViewEntryOrigin,
@@ -344,7 +345,7 @@ use crate::util::bindings::{self, CustomAction, keybinding_name_to_normalized_st
 use crate::util::file::external_editor;
 use crate::util::image::MAX_IMAGE_COUNT_FOR_QUERY;
 use crate::util::truncation::truncate_from_end;
-use crate::view_components::action_button::{ActionButton, ButtonSize, SecondaryTheme};
+use crate::view_components::action_button::{ActionButton, ButtonSize};
 use crate::view_components::{DismissibleToast, ToastFlavor};
 use crate::voltron::{
     Voltron, VoltronEvent, VoltronFeatureView, VoltronFeatureViewHandle, VoltronFeatureViewMeta,
@@ -4158,11 +4159,11 @@ impl Input {
 
         let is_editor_empty = editor.as_ref(ctx).is_empty(ctx);
         let local_agent_button = ctx.add_view(|_| {
-            ActionButton::new("Agent", SecondaryTheme)
+            ActionButton::new("Agent", AgentInputButtonTheme)
                 .with_leading(render_agent_button_avatar)
                 .with_menu(true)
-                .with_size(ButtonSize::Small)
-                .with_tooltip("选择 Claude Code 或 Codex，进入 Agent 模式")
+                .with_size(ButtonSize::AgentInputButton)
+                .with_tooltip("选择 Agent，开始对话")
                 .on_click(|ctx| ctx.dispatch_typed_action(InputAction::ChooseLocalAgent))
         });
 

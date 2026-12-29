@@ -29489,9 +29489,9 @@ impl View for TerminalView {
                         .as_ref(app)
                         .local_agent_picker_save_position_id(app),
                     vec2f(0., -6.),
-                    PositionedElementOffsetBounds::WindowByPosition,
-                    PositionedElementAnchor::TopRight,
-                    ChildAnchor::BottomRight,
+                    PositionedElementOffsetBounds::ParentByPosition,
+                    PositionedElementAnchor::TopLeft,
+                    ChildAnchor::BottomLeft,
                 ),
             );
         }

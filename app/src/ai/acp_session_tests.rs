@@ -10,7 +10,7 @@ fn every_local_harness_can_be_started_as_an_acp_agent() {
         Harness::Claude,
         Harness::Codex,
         Harness::Gemini,
-        Harness::OpenCode,
+        Harness::Antigravity,
     ] {
         assert!(
             acp_launch_for(harness).is_some(),
@@ -76,12 +76,45 @@ fn an_installed_agent_is_pointed_at_rather_than_downloaded_again() {
 
 #[test]
 fn a_harness_that_speaks_acp_itself_needs_no_agent_path() {
-    // Gemini and OpenCode implement the protocol directly, so there is no
+    // Gemini and Antigravity implement the protocol directly, so there is no
     // second binary to locate.
-    for harness in [Harness::Gemini, Harness::OpenCode] {
+    for harness in [Harness::Gemini, Harness::Antigravity] {
         let launch = acp_launch_for(harness).expect("harness can be started");
         assert!(launch.env.is_empty(), "{harness:?} pointed somewhere");
     }
+}
+
+#[test]
+fn antigravity_is_started_as_an_acp_server_rather_than_its_terminal_interface() {
+    let launch = acp_launch_for(Harness::Antigravity).expect("antigravity can be started");
+    let command = shell_words::split(&launch.command).expect("the command can be split");
+
+    let [program, args @ ..] = command.as_slice() else {
+        panic!("no command to run");
+    };
+    assert!(
+        program.ends_with("agy") || program.ends_with("antigravity"),
+        "unexpected program: {program}"
+    );
+    assert_eq!(args, ["acp"]);
+    assert_eq!(launch.title, "Antigravity");
+}
+
+#[test]
+fn an_antigravity_session_refused_for_want_of_a_login_says_how_to_log_in() {
+    let error = "Authentication required";
+
+    let hint = startup_hint(Harness::Antigravity, error).expect("there is something to do");
+    assert!(hint.contains("agy login"), "unexpected hint: {hint}");
+    assert_eq!(startup_hint(Harness::Claude, error), None);
+}
+
+#[test]
+fn an_antigravity_conversation_can_be_picked_up_again_by_name() {
+    let name = harness_name(Harness::Antigravity);
+
+    assert_eq!(name, "antigravity");
+    assert_eq!(harness_from_name(&name), Some(Harness::Antigravity));
 }
 
 #[test]

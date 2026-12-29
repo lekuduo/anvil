@@ -172,6 +172,7 @@ impl GuiSlashCommandDataSource {
             .as_ref(app);
         let icon = match session.harness() {
             warp_cli::agent::Harness::Codex => WarpIcon::OpenAILogo,
+            warp_cli::agent::Harness::Antigravity => WarpIcon::AntigravityLogo,
             _ => WarpIcon::ClaudeLogo,
         };
         // `/skills` lists the agent's skills, filtered by whatever follows it.
