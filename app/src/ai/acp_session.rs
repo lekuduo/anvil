@@ -833,7 +833,7 @@ impl AcpSessionModel {
     fn queue_or_start(&mut self, prompt: QueuedPrompt, ctx: &mut ModelContext<Self>) {
         // A question asked while the agent finishes something on its own is not waiting on a
         // turn of the user's: that exchange is closed and the question starts its own.
-        if self.unsolicited_turn && self.prompts_in_flight == 0 {
+        if self.unsolicited_turn && self.prompts_in_flight == 0 && !self.awaits_permission() {
             self.close_turn(ctx);
         }
         // A command is the agent's to run between turns; sent into one, it
@@ -979,8 +979,22 @@ impl AcpSessionModel {
         if self.prompts_in_flight > 0 || !self.pending_steers.is_empty() {
             return;
         }
+        // A background subagent can still be waiting on a card after the turn that started it
+        // ends. Closing now would take the card with it; the exchange is left to close once the
+        // card is answered and the agent goes quiet.
+        if self.awaits_permission() {
+            self.unsolicited_turn = true;
+            return;
+        }
         self.close_turn(ctx);
         self.start_next_queued_turn(ctx);
+    }
+
+    /// Whether the agent is blocked on a permission card still on screen.
+    fn awaits_permission(&self) -> bool {
+        self.pending_questions
+            .values()
+            .any(|question| matches!(question, PendingQuestion::Permission { .. }))
     }
 
     /// Starts the next queued question, if the user asked one while the agent
@@ -1136,8 +1150,10 @@ impl AcpSessionModel {
         ctx: &mut ModelContext<Self>,
     ) {
         let Some(pending) = self.pending_questions.remove(question_id) else {
+            log::info!("acp answer for a question no longer pending: {question_id}");
             return;
         };
+        log::info!("acp question answered: {question_id}");
         let chosen = answers.iter().find_map(|answer| match answer {
             AskUserQuestionAnswerItem::Answered {
                 question_id: answered,
@@ -1162,7 +1178,16 @@ impl AcpSessionModel {
                     log::warn!("could not answer the agent's permission request: {error}");
                 }
                 if self.unsolicited_turn {
-                    self.close_unsolicited_turn_when_quiet(ctx);
+                    // Someone who asked something while the card waited has waited long enough.
+                    if self.prompts_in_flight == 0
+                        && !self.awaits_permission()
+                        && !self.queued_prompts.is_empty()
+                    {
+                        self.close_turn(ctx);
+                        self.start_next_queued_turn(ctx);
+                    } else {
+                        self.close_unsolicited_turn_when_quiet(ctx);
+                    }
                 }
             }
             PendingQuestion::Setting {
@@ -1188,8 +1213,12 @@ impl AcpSessionModel {
                 }
                 // A setting is changed outside of any turn the agent runs, so
                 // the exchange opened to ask is closed here once it is answered.
-                self.close_turn(ctx);
-                self.start_next_queued_turn(ctx);
+                if self.awaits_permission() {
+                    self.unsolicited_turn = true;
+                } else {
+                    self.close_turn(ctx);
+                    self.start_next_queued_turn(ctx);
+                }
             }
         }
     }
@@ -1524,10 +1553,21 @@ impl AcpSessionModel {
                 actions,
                 option_labels,
             } => {
-                log::info!("acp session asked for permission: {question_id}");
+                log::info!(
+                    "acp session asked for permission: {question_id} (turn open: {})",
+                    self.turn_open
+                );
                 // Whether to ask is the agent's to decide, by the permission
                 // mode it is in; a request that arrives is one it wants
                 // answered.
+                // A background subagent can ask after the turn that started it has ended. With no
+                // turn open the dialog would be refused and lost, and the subagent would wait on
+                // an answer nobody can give.
+                if !self.turn_open {
+                    log::info!("acp permission request arrived with no turn open; opening one");
+                    self.open_turn(None, ctx);
+                    self.unsolicited_turn = true;
+                }
                 // Render the dialog first so the user can see what they are
                 // being asked before the answer is expected.
                 self.apply_actions(actions, ctx);

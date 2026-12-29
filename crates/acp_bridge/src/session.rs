@@ -599,7 +599,7 @@ async fn run_session(
             agent_client_protocol::on_receive_notification!(),
         )
         .on_receive_request(
-            async move |request: RequestPermissionRequest, responder, _connection| {
+            async move |request: RequestPermissionRequest, responder, connection| {
                 let question_id = crate::permission_question_id(&request);
                 let actions = lock(&permission_translator).request_permission(&request);
 
@@ -627,20 +627,20 @@ async fn run_session(
                         .collect(),
                 });
 
-                // The agent is blocked until the user decides, so wait for the
-                // answer rather than guessing one.
-                let chosen = answer_rx.await.ok();
-                let response = match chosen {
-                    Some(index) => {
-                        lock(&permission_translator).permission_response(&question_id, index)
-                    }
-                    // The UI went away before answering. Cancelling releases
-                    // the agent instead of leaving it waiting forever.
-                    None => {
-                        lock(&permission_translator).permission_response(&question_id, usize::MAX)
-                    }
-                };
-                responder.respond(response)
+                // Waited for off the event loop: while a handler runs the connection takes in
+                // nothing else, so one unanswered dialog would hold back the agent's output, every
+                // other subagent's dialog, and the end of the turn.
+                let translator = Arc::clone(&permission_translator);
+                connection.spawn(async move {
+                    // The UI going away before answering cancels, releasing the agent instead of
+                    // leaving it waiting forever.
+                    let index = answer_rx.await.unwrap_or(usize::MAX);
+                    let response = lock(&translator).permission_response(&question_id, index);
+                    // An error here would shut the whole connection down; a reply that cannot be
+                    // sent means it is already going away.
+                    let _ = responder.respond(response);
+                    Ok(())
+                })
             },
             agent_client_protocol::on_receive_request!(),
         );
@@ -700,40 +700,54 @@ async fn run_session(
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |request: WaitForTerminalExitRequest, responder, _connection| {
-                    let result = match wait_host.request_terminal(
+                async move |request: WaitForTerminalExitRequest, responder, connection| {
+                    let terminal = match wait_host.request_terminal(
                         &request.session_id.to_string(),
                         &request.terminal_id.to_string(),
                     ) {
-                        Ok(terminal) => terminal.wait().await.map(WaitForTerminalExitResponse::new),
-                        Err(error) => Err(error),
+                        Ok(terminal) => terminal,
+                        Err(error) => {
+                            return responder.respond_with_result(Err(terminal_error(error)));
+                        }
                     };
-                    responder.respond_with_result(result.map_err(terminal_error))
+                    // A command can run for minutes, and the request that would kill it can only be
+                    // taken in once this handler returns, so the wait happens beside the loop.
+                    connection.spawn(async move {
+                        let result = terminal.wait().await.map(WaitForTerminalExitResponse::new);
+                        let _ = responder.respond_with_result(result.map_err(terminal_error));
+                        Ok(())
+                    })
                 },
                 agent_client_protocol::on_receive_request!(),
             )
             .on_receive_request(
-                async move |request: ReleaseTerminalRequest, responder, _connection| {
+                async move |request: ReleaseTerminalRequest, responder, connection| {
                     let id = request.terminal_id.to_string();
-                    let result =
+                    let terminal =
                         match release_host.request_terminal(&request.session_id.to_string(), &id) {
-                            Ok(terminal) => {
-                                let result = release_host.release(&id);
-                                let _ = tokio::time::timeout(
-                                    std::time::Duration::from_secs(2),
-                                    terminal.wait(),
-                                )
-                                .await;
-                                let actions = lock(&release_translator)
-                                    .terminal_output(&id, terminal.snapshot().presentation());
-                                if !actions.is_empty() {
-                                    let _ = release_events.send(SessionEvent::Actions(actions));
-                                }
-                                result.map(|()| ReleaseTerminalResponse::new())
+                            Ok(terminal) => terminal,
+                            Err(error) => {
+                                return responder.respond_with_result(Err(terminal_error(error)));
                             }
-                            Err(error) => Err(error),
                         };
-                    responder.respond_with_result(result.map_err(terminal_error))
+                    let result = release_host.release(&id);
+                    let translator = release_translator.clone();
+                    let events = release_events.clone();
+                    // The wait for the command's last output stays off the event loop, like every
+                    // other wait on a command.
+                    connection.spawn(async move {
+                        let _ =
+                            tokio::time::timeout(std::time::Duration::from_secs(2), terminal.wait())
+                                .await;
+                        let actions = lock(&translator)
+                            .terminal_output(&id, terminal.snapshot().presentation());
+                        if !actions.is_empty() {
+                            let _ = events.send(SessionEvent::Actions(actions));
+                        }
+                        let result = result.map(|()| ReleaseTerminalResponse::new());
+                        let _ = responder.respond_with_result(result.map_err(terminal_error));
+                        Ok(())
+                    })
                 },
                 agent_client_protocol::on_receive_request!(),
             )
@@ -1193,3 +1207,7 @@ impl Drop for TerminalMonitor {
         self.0.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;
