@@ -17592,6 +17592,14 @@ impl TypedActionView for Input {
                 };
                 self.select_slash_command(command, SlashCommandTrigger::keybinding(), ctx);
             }
+            // Warp's own agent, which the rest of this starts, isn't there in a build whose agents
+            // are local ones: the user picks one of those instead.
+            InputAction::StartNewAgentConversation { .. }
+                if self.should_show_local_agent_button(ctx) =>
+            {
+                let prompt = self.buffer_text(ctx).trim().to_owned();
+                ctx.emit(Event::ChooseLocalAgent { prompt });
+            }
             InputAction::StartNewAgentConversation { origin } => {
                 // Block starting a new conversation if the agent is in control of a long-running command
                 if !self

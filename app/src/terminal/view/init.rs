@@ -1104,8 +1104,8 @@ pub fn init(app: &mut AppContext) {
         .with_linux_or_windows_key_binding("ctrl-alt-["),
     ]);
 
-    // Register bindings for starting a new cloud agent conversation.
-    {
+    // Register bindings for starting a new cloud agent conversation, which Anvil has no cloud for.
+    if ChannelState::channel() != Channel::Oss {
         app.register_fixed_bindings([FixedBinding::new_per_platform(
             PerPlatformKeystroke {
                 mac: "cmd-alt-enter",

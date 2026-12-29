@@ -2448,6 +2448,10 @@ impl AISettings {
     /// False when the user/org has disabled it, cloud conversations are off,
     /// or AI is globally off.
     pub fn is_cloud_handoff_enabled(&self, app: &warpui::AppContext) -> bool {
+        // Anvil has no cloud to hand anything off to.
+        if warp_core::channel::ChannelState::channel() == warp_core::channel::Channel::Oss {
+            return false;
+        }
         if !self.is_any_ai_enabled(app) || *self.should_force_disable_cloud_handoff {
             return false;
         }

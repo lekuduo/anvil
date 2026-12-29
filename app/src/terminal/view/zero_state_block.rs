@@ -1,9 +1,9 @@
 use settings::Setting;
-use warp_core::ui::Icon;
 use warp_errors::report_if_error;
+use warpui::assets::asset_cache::AssetSource;
 use warpui::elements::{
-    ChildAnchor, Container, CrossAxisAlignment, Flex, MainAxisSize, OffsetPositioning,
-    ParentAnchor, ParentElement, ParentOffsetBounds, Shrinkable, Stack, Text,
+    CacheOption, ChildAnchor, Container, CrossAxisAlignment, Flex, Image, MainAxisSize,
+    OffsetPositioning, ParentAnchor, ParentElement, ParentOffsetBounds, Shrinkable, Stack, Text,
 };
 use warpui::fonts::{Properties, Weight};
 use warpui::keymap::Keystroke;
@@ -18,7 +18,7 @@ use warpui::{
 use crate::WorkspaceAction;
 use crate::ai::blocklist::agent_view::{
     AgentViewController, AgentViewControllerEvent, AgentViewEntryOrigin,
-    ENTER_AGENT_VIEW_NEW_CONVERSATION_KEYSTROKE, ENTER_CLOUD_AGENT_VIEW_NEW_CONVERSATION_KEYSTROKE,
+    ENTER_AGENT_VIEW_NEW_CONVERSATION_KEYSTROKE,
 };
 use crate::appearance::Appearance;
 use crate::settings::{AISettings, AISettingsChangedEvent, InputModeSettings};
@@ -44,7 +44,6 @@ pub enum TerminalViewZeroStateAction {
 struct StateHandles {
     dismiss_button: MouseStateHandle,
     start_new_conversation: MouseStateHandle,
-    start_cloud_conversation: MouseStateHandle,
     open_history_menu: MouseStateHandle,
     open_code_review: MouseStateHandle,
     nld_checkbox: MouseStateHandle,
@@ -147,12 +146,17 @@ impl View for TerminalViewZeroStateBlock {
             .with_child(
                 Container::new(
                     ConstrainedBox::new(
-                        Icon::Warp
-                            .to_warpui_icon(theme.main_text_color(theme.background()))
-                            .finish(),
+                        Image::new(
+                            AssetSource::Bundled {
+                                path: "bundled/png/anvil.png",
+                            },
+                            CacheOption::BySize,
+                        )
+                        .contain()
+                        .finish(),
                     )
-                    .with_height(title_font_size)
-                    .with_width(title_font_size)
+                    .with_height(styles::APP_ICON_SIZE)
+                    .with_width(styles::APP_ICON_SIZE)
                     .finish(),
                 )
                 .with_margin_right(8.)
@@ -194,21 +198,6 @@ impl View for TerminalViewZeroStateBlock {
                         });
                     },
                     self.state_handles.start_new_conversation.clone(),
-                )]),
-                app,
-            ),
-            render_standard_message(
-                Message::new(vec![MessageItem::clickable(
-                    vec![
-                        MessageItem::keystroke(
-                            ENTER_CLOUD_AGENT_VIEW_NEW_CONVERSATION_KEYSTROKE.clone(),
-                        ),
-                        MessageItem::text("start a new cloud agent conversation"),
-                    ],
-                    |ctx| {
-                        ctx.dispatch_typed_action(TerminalAction::EnterCloudAgentView);
-                    },
-                    self.state_handles.start_cloud_conversation.clone(),
                 )]),
                 app,
             ),
@@ -408,4 +397,7 @@ mod styles {
     pub const CONTAINER_VERTICAL_PADDING: f32 = 16.;
 
     pub const TITLE_MARGIN_BOTTOM: f32 = 8.;
+
+    /// Larger than the title beside it, as the picture has a clear margin of its own.
+    pub const APP_ICON_SIZE: f32 = 32.;
 }
