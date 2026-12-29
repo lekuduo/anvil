@@ -1,7 +1,13 @@
+pub(crate) mod agent_settings_picker;
 pub(super) mod chips;
 pub mod editor;
 mod environment_selector;
 pub mod toolbar_item;
+
+use agent_settings_picker::{
+    AgentSettingsKind, AgentSettingsPicker, AgentSettingsPickerEvent, effort_label,
+    render_agent_icon,
+};
 
 #[cfg(not(target_family = "wasm"))]
 use std::env;
@@ -39,9 +45,10 @@ use warp_errors::report_if_error;
 use warpui::r#async::{SpawnedFutureHandle, Timer};
 use warpui::elements::{
     ChildAnchor, ChildView, Clipped, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment,
-    DispatchEventResult, Element, Empty, EventHandler, Flex, MainAxisAlignment, MainAxisSize,
-    OffsetPositioning, ParentAnchor, ParentElement, ParentOffsetBounds, Radius, SavePosition,
-    Shrinkable, Stack, Wrap, WrapFill, WrapFillEntireRun,
+    DispatchEventResult, Element, Empty, EventHandler, Flex, Hoverable, MainAxisAlignment,
+    MainAxisSize, MouseStateHandle, OffsetPositioning, ParentAnchor, ParentElement,
+    ParentOffsetBounds, Radius, SavePosition, Shrinkable, Stack, Text, Wrap, WrapFill,
+    WrapFillEntireRun,
 };
 use warpui::{
     AppContext, Entity, EntityId, ModelHandle, SingletonEntity, TypedActionView, View, ViewContext,
@@ -113,7 +120,8 @@ use crate::view_components::DismissibleToast;
 #[cfg(not(target_family = "wasm"))]
 use crate::view_components::ToastLink;
 use crate::view_components::action_button::{
-    ActionButton, ActionButtonTheme, AdjoinedSide, ButtonSize, KeystrokeSource, TooltipAlignment,
+    ActionButton, ActionButtonTheme, AdjoinedSide, ButtonSize, KeystrokeSource, PaneHeaderTheme,
+    TooltipAlignment,
 };
 use crate::workspace::ToastStack;
 #[cfg(not(target_family = "wasm"))]
@@ -253,7 +261,8 @@ pub struct AgentInputFooter {
     /// The model the local agent holding this conversation is using, in
     /// place of Warp's own model picker: that one lists Warp's models, which
     /// mean nothing to the agent. Clicking it opens the agent's `/model`.
-    acp_model_button: ViewHandle<ActionButton>,
+    acp_model_mouse_state: MouseStateHandle,
+    acp_file_button: ViewHandle<ActionButton>,
     /// The local agent's own permission mode — whether it asks before acting
     /// — in place of Warp's automatic-approval toggle. Clicking it opens the
     /// agent's `/mode` choices.
@@ -262,6 +271,8 @@ pub struct AgentInputFooter {
     /// The goal the local agent keeps working toward, shown while one is
     /// set. Clicking it pauses or resumes the goal where the agent allows.
     acp_goal_button: ViewHandle<ActionButton>,
+    acp_stop_button: ViewHandle<ActionButton>,
+    agent_settings_picker: Option<ViewHandle<AgentSettingsPicker>>,
 
     // CLI agent voice input state (self-contained, bypasses editor voice flow).
     #[cfg(feature = "voice_input")]
@@ -484,48 +495,52 @@ impl AgentInputFooter {
                 })
         });
 
-        let acp_model_button = ctx.add_typed_action_view(|_| {
-            ActionButton::new("", AgentInputButtonTheme)
-                .with_foreground_ansi_color(AnsiColorIdentifier::Green)
-                .with_icon(Icon::ClaudeLogo)
-                .with_tooltip("Choose the agent's model")
-                .with_size(ButtonSize::UDIPromptChip)
-                .with_menu(true)
-                .with_max_label_width(200.)
+        let acp_file_button = ctx.add_typed_action_view(|_| {
+            ActionButton::new("", PaneHeaderTheme)
+                .with_icon(Icon::Plus)
+                .with_tooltip("添加文件")
+                .with_tooltip_keybinding(ATTACH_FILE_KEYBINDING)
+                .with_size(button_size)
                 .with_tooltip_alignment(TooltipAlignment::Left)
                 .on_click(|ctx| {
-                    ctx.dispatch_typed_action(AgentInputFooterAction::OpenAgentModelPicker);
+                    ctx.dispatch_typed_action(AgentInputFooterAction::SelectFile);
                 })
         });
         let acp_mode_button = ctx.add_typed_action_view(|_| {
-            ActionButton::new("", AgentInputButtonTheme)
-                .with_foreground_ansi_color(AnsiColorIdentifier::Yellow)
-                .with_icon(Icon::FastForward)
-                .with_tooltip("Choose when the agent asks for permission (shift+tab to cycle)")
-                .with_size(ButtonSize::UDIPromptChip)
+            ActionButton::new("", PaneHeaderTheme)
+                .with_icon(Icon::Shield)
+                .with_size(button_size)
                 .with_menu(true)
                 .with_max_label_width(180.)
-                .with_tooltip_alignment(TooltipAlignment::Left)
                 .on_click(|ctx| {
                     ctx.dispatch_typed_action(AgentInputFooterAction::OpenAgentModePicker);
                 })
         });
         let acp_context_window_button = ctx.add_typed_action_view(|_| {
-            ActionButton::new("", AgentInputButtonTheme)
-                .with_foreground_ansi_color(AnsiColorIdentifier::White)
-                .with_icon(Icon::ContextRemaining100)
-                .with_tooltip("Context remaining")
-                .with_size(ButtonSize::UDIPromptChip)
+            ActionButton::new("", PaneHeaderTheme)
+                .with_icon(Icon::ContextRemaining0)
+                .with_size(button_size)
                 .with_tooltip_alignment(TooltipAlignment::Left)
         });
         let acp_goal_button = ctx.add_typed_action_view(|_ctx| {
-            ActionButton::new("", AgentInputButtonTheme)
+            ActionButton::new("", PaneHeaderTheme)
                 .with_icon(Icon::Compass)
                 .with_size(button_size)
                 .with_max_label_width(220.)
                 .with_tooltip_alignment(TooltipAlignment::Left)
                 .on_click(|ctx| {
                     ctx.dispatch_typed_action(AgentInputFooterAction::ToggleAgentGoal);
+                })
+        });
+        let acp_stop_button = ctx.add_typed_action_view(|_| {
+            ActionButton::new("", PaneHeaderTheme)
+                .with_icon(Icon::StopFilled)
+                .with_icon_ansi_color(AnsiColorIdentifier::Red)
+                .with_tooltip("停止 (Ctrl+C)")
+                .with_size(button_size)
+                .with_tooltip_alignment(TooltipAlignment::Right)
+                .on_click(|ctx| {
+                    ctx.dispatch_typed_action(AgentInputFooterAction::StopAgent);
                 })
         });
         ctx.subscribe_to_model(
@@ -1067,10 +1082,13 @@ impl AgentInputFooter {
             display_chip_config,
             fast_forward_button,
             handoff_to_cloud_button,
-            acp_model_button,
+            acp_model_mouse_state: MouseStateHandle::default(),
+            acp_file_button,
             acp_mode_button,
             acp_context_window_button,
             acp_goal_button,
+            acp_stop_button,
+            agent_settings_picker: None,
             #[cfg(feature = "voice_input")]
             cli_voice_input_lifecycle: VoiceInputLifecycle::default(),
             #[cfg(feature = "voice_input")]
@@ -2268,13 +2286,212 @@ impl AgentInputFooter {
         held_by_agent.then_some(conversation_id)
     }
 
-    /// The model the active conversation's agent reported, if it is running.
-    fn acp_model_name(&self, app: &AppContext) -> Option<String> {
-        let conversation_id = self.active_acp_conversation(app)?;
+    fn active_acp_session(
+        &self,
+        app: &AppContext,
+    ) -> Option<ModelHandle<crate::ai::acp_session::AcpSessionModel>> {
         crate::ai::acp_sessions::AcpSessions::as_ref(app)
-            .get(&conversation_id)?
-            .as_ref(app)
-            .current_model_name()
+            .get(&self.active_acp_conversation(app)?)
+            .cloned()
+    }
+
+    /// Opens the card for changing the agent's setting of `category`. Returns false when there is
+    /// none: the agent has no such setting, or hasn't said yet.
+    pub(crate) fn open_agent_settings(
+        &mut self,
+        category: &str,
+        ctx: &mut ViewContext<Self>,
+    ) -> bool {
+        let Some(kind) = AgentSettingsKind::for_category(category) else {
+            return false;
+        };
+        let Some(session) = self.active_acp_session(ctx) else {
+            return false;
+        };
+        let picker = ctx.add_typed_action_view(|ctx| {
+            AgentSettingsPicker::new(kind, category, session, ctx)
+        });
+        if picker.as_ref(ctx).is_empty() {
+            return false;
+        }
+        ctx.subscribe_to_view(&picker, |me, _, event, ctx| {
+            let AgentSettingsPickerEvent::Closed { return_focus } = event;
+            me.agent_settings_picker = None;
+            if *return_focus {
+                ctx.emit(AgentInputFooterEvent::ModelSelectorClosed);
+            }
+            ctx.notify();
+        });
+        // Focused once the current event is done: the click that opens the card goes on to focus
+        // the input.
+        let to_focus = picker.clone();
+        ctx.spawn(async {}, move |_, (), ctx| ctx.focus(&to_focus));
+        self.agent_settings_picker = Some(picker);
+        ctx.notify();
+        true
+    }
+
+    /// `button`, with the card it opens beside it while that is open.
+    fn with_agent_settings_picker(
+        &self,
+        button: Box<dyn Element>,
+        kind: AgentSettingsKind,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let position_id = format!("agent_settings_{kind:?}_{}", self.terminal_view_id);
+        let button = SavePosition::new(button, &position_id).finish();
+        let Some(picker) = self
+            .agent_settings_picker
+            .as_ref()
+            .filter(|picker| picker.as_ref(app).kind() == kind)
+        else {
+            return button;
+        };
+        use warpui::elements::PositionedElementAnchor;
+        let above = matches!(
+            self.menu_positioning_provider.menu_position(app),
+            MenuPositioning::AboveInputBox
+        );
+        // Each opens from the side its button is on.
+        let (anchor, child_anchor) = match (kind, above) {
+            (AgentSettingsKind::Model, true) => {
+                (PositionedElementAnchor::TopLeft, ChildAnchor::BottomLeft)
+            }
+            (AgentSettingsKind::Model, false) => {
+                (PositionedElementAnchor::BottomLeft, ChildAnchor::TopLeft)
+            }
+            (AgentSettingsKind::Permissions, true) => {
+                (PositionedElementAnchor::TopRight, ChildAnchor::BottomRight)
+            }
+            (AgentSettingsKind::Permissions, false) => {
+                (PositionedElementAnchor::BottomRight, ChildAnchor::TopRight)
+            }
+        };
+        let offset = vec2f(0., if above { -8. } else { 8. });
+        let mut stack = Stack::new().with_child(button);
+        stack.add_positioned_overlay_child(
+            ChildView::new(picker).finish(),
+            OffsetPositioning::offset_from_save_position_element(
+                position_id,
+                offset,
+                warpui::elements::PositionedElementOffsetBounds::WindowByPosition,
+                anchor,
+                child_anchor,
+            ),
+        );
+        stack.finish()
+    }
+
+    /// The local agent's model and how hard it is set to think, which open the card for changing
+    /// them.
+    fn render_acp_model(&self, app: &AppContext) -> Option<Box<dyn Element>> {
+        let session = self.active_acp_session(app)?;
+        let session = session.as_ref(app);
+        let model = session.current_model_name()?;
+        let effort = effort_label(session);
+        let appearance = Appearance::as_ref(app);
+        let theme = appearance.theme();
+        let main_color = theme.main_text_color(theme.background());
+        let sub_color = theme.sub_text_color(theme.background());
+        let font_size = context_chips::display_chip::udi_font_size(appearance);
+        let icon_size = font_size + 1.;
+        let text = |text: String, color: ColorU| {
+            Text::new_inline(text, appearance.ui_font_family(), font_size)
+                .with_color(color)
+                .finish()
+        };
+        let mut row = Flex::row()
+            .with_main_axis_size(MainAxisSize::Min)
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_spacing(5.)
+            .with_child(render_agent_icon(session.harness(), icon_size, theme))
+            .with_child(text(model, main_color.into_solid()));
+        if let Some(effort) = effort {
+            row.add_child(text(effort, sub_color.into_solid()));
+        }
+        row.add_child(
+            ConstrainedBox::new(Icon::ChevronDown.to_warpui_icon(sub_color).finish())
+                .with_width(icon_size)
+                .with_height(icon_size)
+                .finish(),
+        );
+        let row = row.finish();
+        let button = Hoverable::new(self.acp_model_mouse_state.clone(), move |state| {
+            let mut container = Container::new(row)
+                .with_horizontal_padding(6.)
+                .with_vertical_padding(3.)
+                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)));
+            if state.is_hovered() {
+                container = container.with_background(internal_colors::fg_overlay_2(theme));
+            }
+            container.finish()
+        })
+        .with_cursor(warpui::platform::Cursor::PointingHand)
+        .on_click(|ctx, _, _| {
+            ctx.dispatch_typed_action(AgentInputFooterAction::OpenAgentModelPicker);
+        })
+        .finish();
+        Some(self.with_agent_settings_picker(button, AgentSettingsKind::Model, app))
+    }
+
+    /// What is laid out below a local agent's input: on the left what the agent is, on the right
+    /// where and how freely it works.
+    fn render_acp_footer(
+        &self,
+        shared_status: &SharedSessionStatus,
+        is_cloud_context: bool,
+        is_conversation_transcript_context: bool,
+        app: &AppContext,
+    ) -> (Vec<Box<dyn Element>>, Vec<Box<dyn Element>>) {
+        let mut left = vec![ChildView::new(&self.acp_file_button).finish()];
+        left.extend(self.render_acp_model(app));
+        if self.acp_context_window_usage(app).is_some() {
+            left.push(ChildView::new(&self.acp_context_window_button).finish());
+        }
+        if self.acp_has_goal(app) {
+            left.push(ChildView::new(&self.acp_goal_button).finish());
+        }
+
+        let selection = &SessionSettings::as_ref(app).agent_footer_chip_selection;
+        let mut right: Vec<_> = selection
+            .left_items()
+            .iter()
+            .chain(&selection.right_items())
+            .filter(|item| {
+                !matches!(
+                    item,
+                    AgentToolbarItemKind::ModelSelector
+                        | AgentToolbarItemKind::ContextWindowUsage
+                        | AgentToolbarItemKind::FastForwardToggle
+                        | AgentToolbarItemKind::FileAttach
+                        // Everything typed here goes to the agent, whatever it looks like.
+                        | AgentToolbarItemKind::NLDToggle
+                )
+            })
+            .filter_map(|item| {
+                self.render_toolbar_item(
+                    item,
+                    shared_status,
+                    is_cloud_context,
+                    is_conversation_transcript_context,
+                    app,
+                )
+            })
+            .collect();
+        if self.acp_mode_name(app).is_some() {
+            right.push(self.with_agent_settings_picker(
+                ChildView::new(&self.acp_mode_button).finish(),
+                AgentSettingsKind::Permissions,
+                app,
+            ));
+        }
+        if self
+            .active_acp_session(app)
+            .is_some_and(|session| session.as_ref(app).is_turn_running())
+        {
+            right.push(ChildView::new(&self.acp_stop_button).finish());
+        }
+        (left, right)
     }
 
     /// Whether the active conversation's agent has a goal set.
@@ -2317,27 +2534,14 @@ impl AgentInputFooter {
             return;
         };
         let session = session.as_ref(ctx);
-        let label = session.current_model_name().unwrap_or_default();
-        let icon = match session.harness() {
-            warp_cli::agent::Harness::Codex => Icon::OpenAILogo,
-            _ => Icon::ClaudeLogo,
-        };
         let mode = session.current_mode_name().unwrap_or_default();
         let goal = session
             .goal()
             .map(|goal| goal_chip_text(goal, session.can_toggle_goal()));
-        self.acp_model_button.update(ctx, |button, ctx| {
-            button.set_tooltip(
-                Some(format!("Model: {label}\nClick to change (/model)")),
-                ctx,
-            );
-            button.set_label(label, ctx);
-            button.set_icon(Some(icon), ctx);
-        });
         self.acp_mode_button.update(ctx, |button, ctx| {
             button.set_tooltip(
                 Some(format!(
-                    "Permissions: {mode}\nClick to change (/mode); Shift+Tab to cycle"
+                    "权限：{mode}\n点击选择 (/mode)，Shift+Tab 依次切换"
                 )),
                 ctx,
             );
@@ -2356,12 +2560,16 @@ impl AgentInputFooter {
         // agent running here does not produce, so the agent's report is used.
         if self.active_acp_conversation(ctx).is_some() {
             if let Some(usage) = self.acp_context_window_usage(ctx) {
-                let icon = icon_for_context_window_usage(usage);
-                let remaining_pct = ((1.0 - usage) * 100.0).round() as i32;
+                // The ring fills up as the context does.
+                let icon = icon_for_context_window_usage(1.0 - usage);
+                let used_pct = (usage * 100.0).round() as i32;
                 self.acp_context_window_button.update(ctx, |button, ctx| {
                     button.set_icon(Some(icon), ctx);
-                    button.set_label(format!("{remaining_pct}% left"), ctx);
-                    button.set_tooltip(Some(format!("{remaining_pct}% context remaining")), ctx);
+                    button.set_label(format!("{used_pct}%"), ctx);
+                    button.set_tooltip(
+                        Some(format!("上下文已用 {used_pct}%，剩余 {}%", 100 - used_pct)),
+                        ctx,
+                    );
                 });
             }
             return;
@@ -2505,38 +2713,10 @@ impl AgentInputFooter {
         // agent, so those stay.
         if self.active_acp_conversation(app).is_some() {
             match item {
-                AgentToolbarItemKind::ModelSelector => {
-                    let model = self
-                        .acp_model_name(app)
-                        .map(|_| ChildView::new(&self.acp_model_button).finish());
-                    // The goal sits beside the model rather than in a slot of
-                    // its own: it exists only for agents, and only while set.
-                    let Some(goal) = self
-                        .acp_has_goal(app)
-                        .then(|| ChildView::new(&self.acp_goal_button).finish())
-                    else {
-                        return model;
-                    };
-                    return Some(
-                        Flex::row()
-                            .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                            .with_spacing(4.)
-                            .with_children(model)
-                            .with_child(goal)
-                            .finish(),
-                    );
-                }
-                AgentToolbarItemKind::ContextWindowUsage => {
-                    return self
-                        .acp_context_window_usage(app)
-                        .map(|_| ChildView::new(&self.acp_context_window_button).finish());
-                }
-                AgentToolbarItemKind::FastForwardToggle => {
-                    return self
-                        .acp_mode_name(app)
-                        .map(|_| ChildView::new(&self.acp_mode_button).finish());
-                }
-                AgentToolbarItemKind::UsageSummary
+                AgentToolbarItemKind::ModelSelector
+                | AgentToolbarItemKind::ContextWindowUsage
+                | AgentToolbarItemKind::FastForwardToggle
+                | AgentToolbarItemKind::UsageSummary
                 | AgentToolbarItemKind::ShareSession
                 | AgentToolbarItemKind::HandoffToCloud => return None,
                 _ => {}
@@ -2766,20 +2946,7 @@ impl View for AgentInputFooter {
 
         let session_settings = SessionSettings::as_ref(app);
         let left_items = session_settings.agent_footer_chip_selection.left_items();
-        let mut right_items = session_settings.agent_footer_chip_selection.right_items();
-        // A local agent decides when to ask for permission by its own mode,
-        // so its conversation shows that mode next to the model, in the slot
-        // Warp's automatic-approval toggle would take.
-        if self.active_acp_conversation(app).is_some()
-            && !right_items.contains(&AgentToolbarItemKind::FastForwardToggle)
-        {
-            let at = right_items
-                .iter()
-                .position(|item| *item == AgentToolbarItemKind::ModelSelector)
-                .unwrap_or(right_items.len());
-            right_items.insert(at, AgentToolbarItemKind::FastForwardToggle);
-        }
-
+        let right_items = session_settings.agent_footer_chip_selection.right_items();
         let mut left_buttons = Wrap::row()
             .with_main_axis_size(MainAxisSize::Min)
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
@@ -2825,17 +2992,32 @@ impl View for AgentInputFooter {
             left_buttons.add_child(indicator);
         }
 
-        for item in &left_items {
-            if let Some(element) = self.render_toolbar_item(
-                item,
+        let acp_buttons = self.active_acp_conversation(app).is_some().then(|| {
+            self.render_acp_footer(
                 &shared_status,
                 is_cloud_context,
                 is_conversation_transcript_context,
                 app,
-            ) {
-                left_buttons.add_child(element);
-            }
-        }
+            )
+        });
+        let (left_elements, right_elements) = acp_buttons.unwrap_or_else(|| {
+            let render = |items: &[AgentToolbarItemKind]| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        self.render_toolbar_item(
+                            item,
+                            &shared_status,
+                            is_cloud_context,
+                            is_conversation_transcript_context,
+                            app,
+                        )
+                    })
+                    .collect()
+            };
+            (render(&left_items), render(&right_items))
+        });
+        left_buttons.add_children(left_elements);
 
         let mut right_buttons = Flex::row()
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
@@ -2852,17 +3034,7 @@ impl View for AgentInputFooter {
                 .finish(),
             );
         } else {
-            for item in &right_items {
-                if let Some(element) = self.render_toolbar_item(
-                    item,
-                    &shared_status,
-                    is_cloud_context,
-                    is_conversation_transcript_context,
-                    app,
-                ) {
-                    right_buttons.add_child(element);
-                }
-            }
+            right_buttons.add_children(right_elements);
         }
 
         let content = Wrap::row()
@@ -2921,6 +3093,8 @@ pub enum AgentInputFooterAction {
     OpenAgentModePicker,
     /// Clicked the chip showing the local agent's goal.
     ToggleAgentGoal,
+    /// Clicked the button that stops the local agent's turn.
+    StopAgent,
 }
 
 impl TypedActionView for AgentInputFooter {
@@ -3102,10 +3276,15 @@ impl TypedActionView for AgentInputFooter {
                 });
             }
             AgentInputFooterAction::OpenAgentModelPicker => {
-                ctx.emit(AgentInputFooterEvent::OpenAgentModelPicker);
+                self.open_agent_settings("model", ctx);
             }
             AgentInputFooterAction::OpenAgentModePicker => {
-                ctx.emit(AgentInputFooterEvent::OpenAgentModePicker);
+                self.open_agent_settings("mode", ctx);
+            }
+            AgentInputFooterAction::StopAgent => {
+                if let Some(session) = self.active_acp_session(ctx) {
+                    session.update(ctx, |session, ctx| session.cancel(ctx));
+                }
             }
             AgentInputFooterAction::ToggleAgentGoal => {
                 if let Some(session) = self.active_acp_conversation(ctx).and_then(|id| {
@@ -3155,10 +3334,6 @@ impl TypedActionView for AgentInputFooter {
 }
 
 pub enum AgentInputFooterEvent {
-    /// Open the local agent's model choices, as `/model` would.
-    OpenAgentModelPicker,
-    /// Open the local agent's permission modes, as `/mode` would.
-    OpenAgentModePicker,
     #[cfg(feature = "voice_input")]
     ToggleVoiceInput(voice_input::VoiceInputToggledFrom),
     SelectFile,

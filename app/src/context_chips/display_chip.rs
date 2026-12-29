@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use pathfinder_color::ColorU;
 use pathfinder_geometry::vector::{Vector2F, vec2f};
+use warp_core::channel::{Channel, ChannelState};
 use warp_core::features::FeatureFlag;
 use warp_core::ui::theme::Fill;
 use warp_core::ui::theme::color::internal_colors;
@@ -1497,6 +1498,7 @@ impl DisplayChip {
         menu: &ViewHandle<DisplayChipMenu>,
         app: &AppContext,
     ) -> Box<dyn Element> {
+        let is_in_agent_view = self.is_in_agent_view;
         let appearance = Appearance::as_ref(app);
         let theme = appearance.theme();
         // Same color as the plain git branch chip (see `git_branch_chip`).
@@ -1595,7 +1597,11 @@ impl DisplayChip {
 
             // Shared container so padding, border, and corner radius stay
             // consistent with the other UDI chips.
-            let mut chip_element = chip_container(content.finish(), None, appearance);
+            let mut chip_element = if is_in_agent_view {
+                agent_view_chip_container(content.finish(), appearance)
+            } else {
+                chip_container(content.finish(), None, appearance)
+            };
             if state.is_hovered() && is_interactive {
                 chip_element = chip_element.with_background(theme.surface_2());
             }
@@ -2333,6 +2339,17 @@ impl ActionButtonTheme for EnterAgentViewButton {
     }
 }
 
+/// A chip in the agent view's input. Anvil's lies flat on it, beside the agent's own settings.
+fn agent_view_chip_container(content: Box<dyn Element>, appearance: &Appearance) -> Container {
+    if ChannelState::channel() != Channel::Oss {
+        return chip_container(content, None, appearance);
+    }
+    Container::new(content)
+        .with_corner_radius(CornerRadius::with_all(Radius::Pixels(CHIP_CORNER_RADIUS)))
+        .with_vertical_padding(spacing::UDI_CHIP_VERTICAL_PADDING)
+        .with_horizontal_padding(spacing::UDI_CHIP_HORIZONTAL_PADDING)
+}
+
 pub(crate) fn chip_container(
     content: Box<dyn Element>,
     border_override: Option<Border>,
@@ -2413,7 +2430,11 @@ pub(crate) fn render_udi_chip(config: UdiChipConfig, appearance: &Appearance) ->
         );
     }
 
-    let mut container = chip_container(content.finish(), config.border_override, appearance);
+    let mut container = if config.is_in_agent_view && config.border_override.is_none() {
+        agent_view_chip_container(content.finish(), appearance)
+    } else {
+        chip_container(content.finish(), config.border_override, appearance)
+    };
     if config.hovered {
         container = container.with_background(appearance.theme().surface_2());
     }

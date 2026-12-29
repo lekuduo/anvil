@@ -928,7 +928,8 @@ impl BlocklistAIStatusBar {
                         ),
                     },
                 ),
-                stop_button: Some(ButtonProps {
+                // A local agent is stopped from its input.
+                stop_button: (!is_local_agent).then_some(ButtonProps {
                     button_handle: &self.state_handles.stop_button,
                     keystroke: self.stop_keystroke.as_ref(),
                     is_active: false,

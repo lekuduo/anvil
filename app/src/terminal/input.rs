@@ -496,13 +496,13 @@ fn get_stable_agent_mode_hint_text(cached_hint: &mut Option<&'static str>) -> &'
     }
 }
 
-const AGENT_MODE_AI_ENABLED_STEER_HINT_TEXT_UDI: &str = "Steer the running agent";
+const AGENT_MODE_AI_ENABLED_STEER_HINT_TEXT_UDI: &str = "随时补充要求，agent 会边做边看";
 const AGENT_MODE_AI_ENABLED_STEER_HINT_TEXT_CLASSIC: &str =
     "Steer the running agent, or backspace to exit";
 const AGENT_MODE_AI_ENABLED_QUEUE_HINT_TEXT_UDI: &str = "Queue a follow up for the running agent";
 const AGENT_MODE_AI_ENABLED_QUEUE_HINT_TEXT_CLASSIC: &str =
     "Queue a follow up for the running agent, or backspace to exit";
-const AGENT_MODE_AI_ENABLED_FOLLOW_UP_HINT_TEXT_UDI: &str = "Ask a follow up";
+const AGENT_MODE_AI_ENABLED_FOLLOW_UP_HINT_TEXT_UDI: &str = "随时提问，/ 可执行操作";
 const AGENT_MODE_AI_ENABLED_FOLLOW_UP_HINT_TEXT_CLASSIC: &str =
     "Ask a follow up, or backspace to exit";
 
@@ -3035,14 +3035,6 @@ impl Input {
                 AgentInputFooterEvent::ModelSelectorClosed
                 | AgentInputFooterEvent::EnvironmentSelectorClosed => {
                     me.focus_input_box(ctx);
-                }
-                AgentInputFooterEvent::OpenAgentModelPicker => {
-                    me.replace_buffer_content("/model", ctx);
-                    me.send_typed_command_to_acp_session(ctx);
-                }
-                AgentInputFooterEvent::OpenAgentModePicker => {
-                    me.replace_buffer_content("/mode", ctx);
-                    me.send_typed_command_to_acp_session(ctx);
                 }
                 AgentInputFooterEvent::ToggleInlineModelSelector { initial_tab } => {
                     me.toggle_inline_model_selector_from_chip(*initial_tab, ctx);
@@ -15597,6 +15589,18 @@ impl Input {
             "effort" | "thinking" => Some("thought_level"),
             _ => None,
         };
+
+        let opened_settings = setting_category.is_some_and(|category| {
+            self.agent_input_footer
+                .update(ctx, |footer, ctx| footer.open_agent_settings(category, ctx))
+        });
+        if opened_settings {
+            self.close_input_suggestions(/*should_focus_input=*/ false, ctx);
+            self.editor.update(ctx, |editor, ctx| {
+                editor.clear_buffer(ctx);
+            });
+            return true;
+        }
 
         let handled = session.update(ctx, |session, ctx| match setting_category {
             Some(category) if session.ask_setting(category, typed.clone(), ctx) => true,

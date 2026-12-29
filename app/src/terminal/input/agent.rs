@@ -3,10 +3,12 @@ use warp_core::settings::Setting;
 use warp_core::ui::theme::color::internal_colors;
 use warpui::elements::{
     Align, AnchorPair, Border, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment,
-    DispatchEventResult, DropTarget, Element, Empty, EventHandler, Expanded, Flex, Hoverable,
+    DispatchEventResult, DropTarget, Element, Empty, EventHandler, Expanded, Fill as ElementFill,
+    Flex, Hoverable,
     MainAxisSize, OffsetPositioning, OffsetType, ParentElement, PositionedElementOffsetBounds,
     PositioningAxis, Radius, SavePosition, Stack, XAxisAnchor, YAxisAnchor,
 };
+use warpui::geometry::vector::vec2f;
 use warpui::presenter::ChildView;
 use warpui::{AppContext, SingletonEntity as _, ViewHandle};
 
@@ -32,6 +34,15 @@ use crate::settings::InputModeSettings;
 use crate::terminal::settings::TerminalSettings;
 use crate::terminal::view::TerminalAction;
 use crate::terminal::view::ambient_agent::HostSelector;
+use crate::ui_components::running_glow::{GlowPath, RunningGlow};
+use crate::ui_components::winter::{self, Frost, Snow};
+
+const INPUT_CORNER_RADIUS: f32 = 14.;
+const INPUT_MARGIN: f32 = 10.;
+/// Room for the snow that lies on the input in winter.
+const INPUT_MARGIN_TOP: f32 = 6.;
+/// The faint ring around the input's own border.
+const INPUT_RING_WIDTH: f32 = 3.;
 
 pub(super) const CLOUD_MODE_V2_MAX_WIDTH: f32 = 720.;
 
@@ -227,9 +238,51 @@ impl Input {
                 })
                 .finish(),
         )
-        .with_border(Border::top(1.).with_border_color(border_color))
-        .with_padding_bottom(4.)
+        .with_padding_top(4.)
+        .with_padding_bottom(8.)
         .finish();
+        let is_running = self.is_agent_running(app);
+        let is_winter = winter::is_season(chrono::Local::now().date_naive());
+        let input = if is_winter {
+            Frost::new(input, INPUT_CORNER_RADIUS).finish()
+        } else {
+            input
+        };
+        let input = if is_running {
+            RunningGlow::new(input, GlowPath::Around, INPUT_CORNER_RADIUS).finish()
+        } else {
+            input
+        };
+        let theme = appearance.theme();
+        let input = Container::new(input)
+            // Lighter towards the top, as glass lit from above.
+            .with_background(ElementFill::Gradient {
+                start: vec2f(0., 0.),
+                end: vec2f(0., 1.),
+                start_color: theme.surface_2().into_solid(),
+                end_color: theme.surface_1().into_solid(),
+            })
+            .with_border(Border::all(1.).with_border_color(border_color))
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(INPUT_CORNER_RADIUS)))
+            .finish();
+        let ring_radius = INPUT_CORNER_RADIUS + INPUT_RING_WIDTH;
+        let input = Container::new(input)
+            .with_uniform_padding(INPUT_RING_WIDTH)
+            .with_background(internal_colors::fg_overlay_1(theme))
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(ring_radius)))
+            .finish();
+        let input = if is_winter {
+            let is_falling = is_running && !self.is_input_at_top(&model, app);
+            Snow::new(input, ring_radius, is_falling).finish()
+        } else {
+            input
+        };
+        let input = Container::new(input)
+            .with_margin_top(INPUT_MARGIN_TOP)
+            .with_margin_left(INPUT_MARGIN)
+            .with_margin_right(INPUT_MARGIN)
+            .with_margin_bottom(INPUT_MARGIN)
+            .finish();
 
         let mut column = Flex::column();
 
@@ -335,6 +388,15 @@ impl Input {
         );
 
         SavePosition::new(outer_stack.finish(), &self.save_position_id()).finish()
+    }
+
+    fn is_agent_running(&self, app: &AppContext) -> bool {
+        self.agent_view_controller
+            .as_ref(app)
+            .agent_view_state()
+            .active_conversation_id()
+            .and_then(|id| BlocklistAIHistoryModel::as_ref(app).conversation(&id))
+            .is_some_and(|conversation| conversation.status().is_in_progress())
     }
 
     fn render_cloud_mode_v2_composing_input(&self, app: &AppContext) -> Box<dyn Element> {

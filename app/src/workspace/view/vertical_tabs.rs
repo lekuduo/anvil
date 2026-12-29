@@ -68,6 +68,7 @@ use crate::ui_components::agent_icon::terminal_view_agent_icon_variant;
 use crate::ui_components::buttons::combo_inner_button;
 use crate::ui_components::icon_with_status::{IconWithStatusVariant, render_icon_with_status};
 use crate::ui_components::icons::Icon as UiIcon;
+use crate::ui_components::running_glow::{GlowPath, RunningGlow};
 use crate::util::bindings::keybinding_name_to_display_string;
 use crate::util::color::Opacity;
 use crate::workspace::action::{NewSessionMenuAnchor, WorkspaceAction};
@@ -104,7 +105,7 @@ const PIN_INDICATOR_ICON_SIZE: f32 = 16.;
 const PIN_INDICATOR_CORNER_INSET: f32 = 6.;
 const GROUP_ACTION_BUTTON_PADDING: f32 = 2.;
 const GROUP_ACTION_BUTTON_GAP: f32 = 2.;
-const ROW_CORNER_RADIUS: f32 = 4.;
+const ROW_CORNER_RADIUS: f32 = 8.;
 const TAB_GROUP_MEMBER_INDENT: f32 = 12.;
 const TAB_GROUP_ICON_SIZE: f32 = 16.;
 const TAB_GROUP_CONTENT_INSET: f32 = 4.;
@@ -373,6 +374,7 @@ fn render_pane_row_element(
     padding: Padding,
     defer_events_to_children: bool,
     content: Box<dyn Element>,
+    is_agent_running: bool,
     theme: &WarpTheme,
 ) -> Box<dyn Element> {
     let detail_target = supports_vertical_tabs_detail_sidecar(&props.typed).then(|| {
@@ -423,9 +425,15 @@ fn render_pane_row_element(
         } else {
             stack_position.corner_radius()
         };
-        let mut container = Container::new(Clipped::new(content).finish())
+        let content = Container::new(Clipped::new(content).finish())
             .with_padding(padding)
-            .with_corner_radius(corner_radius);
+            .finish();
+        let content = if is_agent_running {
+            RunningGlow::new(content, GlowPath::BottomEdge, ROW_CORNER_RADIUS).finish()
+        } else {
+            content
+        };
+        let mut container = Container::new(content).with_corner_radius(corner_radius);
 
         if let Some(background) = pane_row_background(
             pane_color,
@@ -3332,6 +3340,15 @@ fn render_passive_terminal_diff_stats_badge(
     )
 }
 
+fn is_agent_running(typed: &TypedPane<'_>, app: &AppContext) -> bool {
+    let TypedPane::Terminal(terminal_pane) = typed else {
+        return false;
+    };
+    let terminal_view = terminal_pane.terminal_view(app);
+    terminal_view_agent_icon_variant(terminal_view.as_ref(app), app)
+        .is_some_and(|variant| variant.is_running())
+}
+
 fn resolve_icon_with_status_variant(
     typed: &TypedPane<'_>,
     title: &str,
@@ -3626,7 +3643,15 @@ fn render_pane_row(props: PaneProps<'_>, app: &AppContext) -> Box<dyn Element> {
         .with_child(Shrinkable::new(1., text_content).finish())
         .finish();
 
-    render_pane_row_element(props, Padding::uniform(8.), true, content, theme)
+    let is_agent_running = is_agent_running(&props.typed, app);
+    render_pane_row_element(
+        props,
+        Padding::uniform(8.),
+        true,
+        content,
+        is_agent_running,
+        theme,
+    )
 }
 
 enum TypedPane<'a> {
@@ -5036,7 +5061,15 @@ fn render_summary_tab_item(
         .with_child(Shrinkable::new(1., text_col.finish()).finish())
         .finish();
 
-    render_pane_row_element(props, Padding::uniform(8.), true, content, theme)
+    let is_agent_running = is_agent_running(&props.typed, app);
+    render_pane_row_element(
+        props,
+        Padding::uniform(8.),
+        true,
+        content,
+        is_agent_running,
+        theme,
+    )
 }
 
 fn render_summary_primary_label_line(
@@ -7560,7 +7593,15 @@ fn render_compact_pane_row(props: PaneProps<'_>, app: &AppContext) -> Box<dyn El
         .with_child(Shrinkable::new(1., text_col.finish()).finish())
         .finish();
 
-    render_pane_row_element(props, Padding::uniform(8.), true, content, theme)
+    let is_agent_running = is_agent_running(&props.typed, app);
+    render_pane_row_element(
+        props,
+        Padding::uniform(8.),
+        true,
+        content,
+        is_agent_running,
+        theme,
+    )
 }
 
 impl Workspace {

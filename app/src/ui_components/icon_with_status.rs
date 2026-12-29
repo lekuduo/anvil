@@ -156,6 +156,20 @@ pub(crate) enum IconWithStatusVariant {
     },
 }
 
+impl IconWithStatusVariant {
+    /// Whether this stands for an agent that is working right now.
+    pub(crate) fn is_running(&self) -> bool {
+        match self {
+            Self::OzAgent { status, .. }
+            | Self::CLIAgent { status, .. }
+            | Self::CustomAvatar { status, .. } => status
+                .as_ref()
+                .is_some_and(ConversationStatus::is_in_progress),
+            Self::Neutral { .. } | Self::NeutralElement { .. } => false,
+        }
+    }
+}
+
 /// Renders an icon-with-status component sized entirely from a single `total_size`. All
 /// sub-components (brand circle, status badge, cloud lobe) are derived proportionally,
 /// so callers only need to pick the size they want.

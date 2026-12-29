@@ -82,6 +82,7 @@ fn init_overlapping_keybindings(app: &mut AppContext) {
 /// Register keybindings for [`TerminalView`] actions.
 pub fn init(app: &mut AppContext) {
     super::local_agent_picker::init(app);
+    crate::ai::blocklist::agent_view::agent_input_footer::agent_settings_picker::init(app);
     use warpui::keymap::macros::*;
 
     app.register_binding_validator::<TerminalView>(is_binding_pty_compliant);
