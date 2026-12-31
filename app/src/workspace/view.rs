@@ -15,6 +15,7 @@ pub(crate) mod left_panel;
 pub(crate) mod onboarding;
 pub(crate) mod openwarp_launch_modal;
 pub(crate) mod orchestration_launch_modal;
+mod projects_panel;
 pub(crate) mod right_panel;
 pub(crate) mod saved_replies_list;
 mod startup_directory;
@@ -141,8 +142,8 @@ use super::close_session_confirmation_dialog::{
     CloseSessionConfirmationDialog, CloseSessionConfirmationEvent,
 };
 use super::delete_conversation_confirmation_dialog::{
-    DeleteConversationConfirmationDialog, DeleteConversationConfirmationEvent,
-    DeleteConversationDialogSource,
+    ConversationToDelete, DeleteConversationConfirmationDialog,
+    DeleteConversationConfirmationEvent, DeleteConversationDialogSource,
 };
 use super::hoa_onboarding::{
     HoaOnboardingFlow, HoaOnboardingFlowEvent, HoaOnboardingStep, mark_hoa_onboarding_completed,
@@ -545,6 +546,7 @@ use crate::workspace::view::openwarp_launch_modal::{
 use crate::workspace::view::orchestration_launch_modal::{
     OrchestrationLaunchModal, OrchestrationLaunchModalEvent,
 };
+use crate::workspace::view::projects_panel::{ProjectsPanelEvent, ProjectsPanelView, SelectionBar};
 use crate::workspace::view::right_panel::{RightPanelEvent, RightPanelView};
 use crate::workspace::{ForkFromExchange, ForkedConversationDestination};
 use crate::workspaces::update_manager::TeamUpdateManager;
@@ -1200,6 +1202,8 @@ pub struct Workspace {
     vertical_tabs_panel_open: bool,
     vertical_tabs_panel: VerticalTabsPanelState,
     left_panel_view: ViewHandle<LeftPanelView>,
+    projects_panel_view: ViewHandle<ProjectsPanelView>,
+    projects_selection_bar: ViewHandle<SelectionBar>,
     left_panel_views: Vec<ToolPanelView>,
     right_panel_view: ViewHandle<RightPanelView>,
     working_directories_model: ModelHandle<pane_group::WorkingDirectoriesModel>,
@@ -1450,11 +1454,18 @@ impl Workspace {
         });
         ctx.subscribe_to_view(&editor, |me, editor_view, event, ctx| match event {
             EditorEvent::Edited(_) => {
-                me.vertical_tabs_panel.search_query = editor_view.as_ref(ctx).buffer_text(ctx);
+                let query = editor_view.as_ref(ctx).buffer_text(ctx);
+                me.projects_panel_view.update(ctx, |panel, ctx| {
+                    panel.set_search_query(query.clone(), ctx);
+                });
+                me.vertical_tabs_panel.search_query = query;
                 ctx.notify();
             }
             EditorEvent::Escape => {
                 me.vertical_tabs_panel.search_query.clear();
+                me.projects_panel_view.update(ctx, |panel, ctx| {
+                    panel.set_search_query(String::new(), ctx);
+                });
                 me.focus_active_tab(ctx);
             }
             _ => {}
@@ -3150,6 +3161,15 @@ impl Workspace {
             me.handle_left_panel_event(event, ctx);
         });
 
+        let projects_panel_view = ctx.add_typed_action_view(ProjectsPanelView::new);
+        ctx.subscribe_to_view(&projects_panel_view, |me, _, event, ctx| {
+            me.handle_projects_panel_event(event, ctx);
+        });
+        let projects_selection_bar = ctx.add_typed_action_view({
+            let panel = projects_panel_view.clone();
+            move |ctx| SelectionBar::new(panel, ctx)
+        });
+
         let right_panel_view = ctx.add_typed_action_view(|ctx| {
             RightPanelView::new(working_directories_model.clone(), ctx)
         });
@@ -3582,6 +3602,8 @@ impl Workspace {
             vertical_tabs_panel: Default::default(),
             left_panel_view,
             left_panel_views,
+            projects_panel_view,
+            projects_selection_bar,
             right_panel_view,
             working_directories_model,
             shown_staging_banner_count: 0,
@@ -3906,6 +3928,7 @@ impl Workspace {
                 if !vertical_tabs_enabled {
                     self.close_vertical_tabs_settings_popup();
                 }
+                self.update_left_panel_available_views(ctx);
                 self.sync_panel_positions_from_config(ctx);
                 self.sync_window_button_visibility(ctx);
                 ctx.notify();
@@ -4977,6 +5000,209 @@ impl Workspace {
         });
     }
 
+    fn handle_projects_panel_event(
+        &mut self,
+        event: &ProjectsPanelEvent,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        match event {
+            ProjectsPanelEvent::ConversationsChanged | ProjectsPanelEvent::SelectionChanged => {
+                ctx.notify();
+            }
+            ProjectsPanelEvent::CloseConversation(id) => self.close_conversation(*id, ctx),
+            ProjectsPanelEvent::NewConversation { directory, harness } => {
+                self.open_directory_in_new_tab(directory.clone(), ctx);
+                if let Some(input) = self.get_active_input_view_handle(ctx) {
+                    input.update(ctx, |input, ctx| {
+                        input.start_local_agent_in_directory(*harness, directory.clone(), ctx);
+                    });
+                }
+            }
+            ProjectsPanelEvent::InstallAgent { directory, command } => {
+                self.open_directory_in_new_tab(directory.clone(), ctx);
+                if let Some(input) = self.get_active_input_view_handle(ctx) {
+                    input.update(ctx, |input, ctx| input.replace_buffer_content(command, ctx));
+                }
+            }
+            ProjectsPanelEvent::OpenTerminal { directory } => {
+                self.open_directory_in_new_tab(directory.clone(), ctx);
+            }
+            ProjectsPanelEvent::DeleteConversations(source) => {
+                self.show_delete_conversation_confirmation_dialog(source.clone(), ctx);
+            }
+        }
+    }
+
+    /// Closes the pane showing `conversation_id`, and its tab if that is all the tab holds.
+    fn close_conversation(
+        &mut self,
+        conversation_id: AIConversationId,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let location = self.tabs.iter().enumerate().find_map(|(index, tab)| {
+            let pane_group = tab.pane_group.as_ref(ctx);
+            let pane_id = pane_group.visible_pane_ids().into_iter().find(|pane_id| {
+                Self::conversation_in_pane(pane_group, *pane_id, ctx) == Some(conversation_id)
+            })?;
+            Some((index, pane_id))
+        });
+        let Some((index, pane_id)) = location else {
+            let window_id = ctx.window_id();
+            ToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
+                toast_stack.add_ephemeral_toast(
+                    DismissibleToast::error(
+                        "This conversation is open in another window.".to_string(),
+                    ),
+                    window_id,
+                    ctx,
+                );
+            });
+            return;
+        };
+        let pane_group = self.tabs[index].pane_group.clone();
+        if pane_group.as_ref(ctx).visible_pane_ids().len() == 1 {
+            self.close_tab(index, false, true, ctx);
+        } else {
+            pane_group.update(ctx, |pane_group, ctx| {
+                pane_group.close_pane_with_confirmation(pane_id, ctx);
+            });
+        }
+    }
+
+    /// Deletes conversations, given with the terminal view each is in, and says how that went.
+    fn delete_conversations(
+        &mut self,
+        conversations: impl IntoIterator<Item = (AIConversationId, Option<EntityId>)>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let (mut deleted_count, mut failed_count) = (0, 0);
+        for (conversation_id, terminal_view_id) in conversations {
+            if self.delete_conversation(conversation_id, terminal_view_id, ctx) {
+                deleted_count += 1;
+            } else {
+                failed_count += 1;
+            }
+        }
+        let toast = match (deleted_count, failed_count) {
+            (_, 1..) => DismissibleToast::error(
+                "Failed to delete conversation. Please exit the agent view and try again."
+                    .to_string(),
+            ),
+            (1, 0) => DismissibleToast::success("Conversation deleted".to_string()),
+            (_, _) => DismissibleToast::success(format!("{deleted_count} conversations deleted")),
+        };
+        let window_id = ctx.window_id();
+        ToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
+            toast_stack.add_ephemeral_toast(toast, window_id, ctx);
+        });
+    }
+
+    /// Returns false if the conversation is on screen and can't be left.
+    fn delete_conversation(
+        &mut self,
+        conversation_id: AIConversationId,
+        terminal_view_id: Option<EntityId>,
+        ctx: &mut ViewContext<Self>,
+    ) -> bool {
+        let unused_tab = self.tab_used_only_for_conversation(conversation_id, ctx);
+        // Exit agent view first if this conversation is currently expanded. This must happen
+        // before updating BlocklistAIHistoryModel to avoid circular model references.
+        if let Some(controller) =
+            ActiveAgentViewsModel::as_ref(ctx).get_controller_for_conversation(conversation_id, ctx)
+        {
+            let has_exited = controller.update(ctx, |controller, ctx| {
+                controller.set_agent_only(false, ctx);
+                controller.exit_agent_view(ctx);
+                !controller.is_active()
+            });
+            if !has_exited {
+                return false;
+            }
+        }
+
+        conversation_utils::delete_conversation(conversation_id, terminal_view_id, ctx);
+        if let Some(index) = unused_tab {
+            self.close_tab(index, true, false, ctx);
+        }
+        send_telemetry_from_ctx!(TelemetryEvent::ConversationListItemDeleted, ctx);
+        true
+    }
+
+    /// The tab that holds nothing but `conversation_id`, in a terminal no command was run in. The
+    /// last tab is left out, since closing it closes the window.
+    fn tab_used_only_for_conversation(
+        &self,
+        conversation_id: AIConversationId,
+        app: &AppContext,
+    ) -> Option<usize> {
+        if self.tabs.len() == 1 {
+            return None;
+        }
+        (0..self.tabs.len())
+            .filter(|index| self.is_tab_listed_as_conversation(*index, app))
+            .find(|index| {
+                let pane_group = self.tabs[*index].pane_group.as_ref(app);
+                pane_group.visible_pane_ids().into_iter().all(|pane_id| {
+                    Self::conversation_in_pane(pane_group, pane_id, app) == Some(conversation_id)
+                        && pane_group
+                            .terminal_view_from_pane_id(pane_id, app)
+                            .is_some_and(|terminal| !terminal.as_ref(app).has_run_a_command())
+                })
+            })
+    }
+
+    /// The conversation `pane_id` is showing in place of its terminal, if any.
+    fn conversation_in_pane(
+        pane_group: &PaneGroup,
+        pane_id: PaneId,
+        app: &AppContext,
+    ) -> Option<AIConversationId> {
+        let terminal = pane_group.terminal_view_from_pane_id(pane_id, app)?;
+        let controller = terminal.as_ref(app).agent_view_controller().as_ref(app);
+        controller
+            .is_fullscreen()
+            .then(|| controller.agent_view_state().active_conversation_id())
+            .flatten()
+    }
+
+    /// Whether the projects panel stands in for this pane's row in the tab list.
+    fn is_pane_listed_as_conversation(
+        &self,
+        pane_group: &PaneGroup,
+        pane_id: PaneId,
+        app: &AppContext,
+    ) -> bool {
+        Self::shows_projects_panel(app)
+            && Self::conversation_in_pane(pane_group, pane_id, app)
+                .is_some_and(|id| self.projects_panel_view.as_ref(app).lists_conversation(id))
+    }
+
+    /// The closest tab before `index` that has a row in the tab list.
+    fn previous_tab_in_list(&self, index: usize, app: &AppContext) -> Option<usize> {
+        (0..index)
+            .rev()
+            .find(|index| !self.is_tab_listed_as_conversation(*index, app))
+    }
+
+    /// The closest tab after `index` that has a row in the tab list.
+    fn next_tab_in_list(&self, index: usize, app: &AppContext) -> Option<usize> {
+        (index + 1..self.tabs.len()).find(|index| !self.is_tab_listed_as_conversation(*index, app))
+    }
+
+    /// Whether every pane of this tab is listed in the projects panel, leaving it no row in the
+    /// tab list.
+    fn is_tab_listed_as_conversation(&self, index: usize, app: &AppContext) -> bool {
+        let Some(tab) = self.tabs.get(index) else {
+            return false;
+        };
+        let pane_group = tab.pane_group.as_ref(app);
+        let pane_ids = pane_group.visible_pane_ids();
+        !pane_ids.is_empty()
+            && pane_ids
+                .into_iter()
+                .all(|pane_id| self.is_pane_listed_as_conversation(pane_group, pane_id, app))
+    }
+
     /// Add a new terminal tab and enter the agent view with a new conversation.
     fn add_terminal_tab_with_new_agent_view(&mut self, ctx: &mut ViewContext<Self>) {
         let was_left_panel_open = self.active_tab_pane_group().as_ref(ctx).left_panel_open;
@@ -5481,24 +5707,30 @@ impl Workspace {
         let directory = directory.trim_end_matches('/');
         self.tabs.iter().find_map(|tab| {
             let pane_group = tab.pane_group.as_ref(ctx);
-            pane_group.visible_pane_ids().into_iter().find_map(|pane_id| {
-                let terminal_view = pane_group.terminal_view_from_pane_id(pane_id, ctx)?;
-                let terminal_view = terminal_view.as_ref(ctx);
-                let is_free = !terminal_view.agent_view_controller().as_ref(ctx).is_active()
-                    && !terminal_view
-                        .model
-                        .lock()
-                        .block_list()
-                        .active_block()
-                        .is_active_and_long_running();
-                let is_in_directory = terminal_view
-                    .pwd()
-                    .is_some_and(|pwd| pwd.trim_end_matches('/') == directory);
-                (is_free && is_in_directory).then_some(PaneViewLocator {
-                    pane_group_id: tab.pane_group.id(),
-                    pane_id,
+            pane_group
+                .visible_pane_ids()
+                .into_iter()
+                .find_map(|pane_id| {
+                    let terminal_view = pane_group.terminal_view_from_pane_id(pane_id, ctx)?;
+                    let terminal_view = terminal_view.as_ref(ctx);
+                    let is_free = !terminal_view
+                        .agent_view_controller()
+                        .as_ref(ctx)
+                        .is_active()
+                        && !terminal_view
+                            .model
+                            .lock()
+                            .block_list()
+                            .active_block()
+                            .is_active_and_long_running();
+                    let is_in_directory = terminal_view
+                        .pwd()
+                        .is_some_and(|pwd| pwd.trim_end_matches('/') == directory);
+                    (is_free && is_in_directory).then_some(PaneViewLocator {
+                        pane_group_id: tab.pane_group.id(),
+                        pane_id,
+                    })
                 })
-            })
         })
     }
 
@@ -6863,9 +7095,12 @@ impl Workspace {
             } => {
                 self.show_delete_conversation_confirmation_dialog(
                     DeleteConversationDialogSource {
-                        conversation_id: *conversation_id,
-                        conversation_title: conversation_title.clone(),
-                        terminal_view_id: *terminal_view_id,
+                        conversations: vec![ConversationToDelete {
+                            conversation_id: *conversation_id,
+                            conversation_title: conversation_title.clone(),
+                            terminal_view_id: *terminal_view_id,
+                        }],
+                        in_progress_count: 0,
                     },
                     ctx,
                 );
@@ -11871,11 +12106,10 @@ impl Workspace {
             DeleteConversationConfirmationEvent::Confirm { source } => {
                 self.current_workspace_state
                     .is_delete_conversation_confirmation_dialog_open = false;
-                self.handle_action(
-                    &WorkspaceAction::ExecuteDeleteConversation {
-                        conversation_id: source.conversation_id,
-                        terminal_view_id: source.terminal_view_id,
-                    },
+                self.delete_conversations(
+                    source.conversations.iter().map(|conversation| {
+                        (conversation.conversation_id, conversation.terminal_view_id)
+                    }),
                     ctx,
                 );
                 ctx.focus(&self.left_panel_view);
@@ -13685,7 +13919,12 @@ impl Workspace {
 
         // A terminal already sitting in the directory the conversation works in is where it
         // left off; carrying on there keeps its shell and history rather than opening a stranger.
-        if matches!(restore_layout, None | Some(RestoreConversationLayout::NewTab))
+        // Where conversations are listed apart from terminals, taking one over would lose it from
+        // the tab list instead.
+        if matches!(
+            restore_layout,
+            None | Some(RestoreConversationLayout::NewTab)
+        ) && !Self::shows_projects_panel(ctx)
             && let Some(locator) = self.idle_terminal_for_conversation(conversation_id, ctx)
         {
             self.focus_pane(locator, ctx);
@@ -24340,15 +24579,24 @@ impl Workspace {
         }
     }
 
+    fn shows_conversation_history(ctx: &AppContext) -> bool {
+        FeatureFlag::AgentViewConversationListView.is_enabled()
+            && *AISettings::as_ref(ctx).show_conversation_history
+    }
+
+    /// Whether conversations are listed by project under the vertical tabs, which replaces the
+    /// conversation list in the left panel.
+    fn shows_projects_panel(ctx: &AppContext) -> bool {
+        Self::shows_conversation_history(ctx) && uses_vertical_tabs(ctx)
+    }
+
     /// Computes the list of available left panel views based on current AI settings and feature flags.
     fn compute_left_panel_views(ctx: &AppContext) -> Vec<ToolPanelView> {
         let mut views = vec![];
         if cfg!(feature = "local_fs") && *CodeSettings::as_ref(ctx).show_project_explorer.value() {
             views.push(ToolPanelView::ProjectExplorer);
         }
-        if FeatureFlag::AgentViewConversationListView.is_enabled()
-            && *AISettings::as_ref(ctx).show_conversation_history
-        {
+        if Self::shows_conversation_history(ctx) && !uses_vertical_tabs(ctx) {
             views.push(ToolPanelView::ConversationListView);
         }
         if cfg!(feature = "local_fs")
@@ -26274,8 +26522,8 @@ impl TypedActionView for Workspace {
             }
             #[cfg(not(target_family = "wasm"))]
             ContinueConversationLocally { conversation_id } => {
-                let harness = harness_conversation_was_held_with(conversation_id)
-                    .unwrap_or(Harness::Claude);
+                let harness =
+                    harness_conversation_was_held_with(conversation_id).unwrap_or(Harness::Claude);
                 self.fork_ai_conversation(
                     *conversation_id,
                     None,
@@ -26818,7 +27066,9 @@ impl TypedActionView for Workspace {
                 }
             }
             ToggleConversationListView => {
-                if FeatureFlag::AgentViewConversationListView.is_enabled() {
+                if Self::shows_projects_panel(ctx) {
+                    self.toggle_vertical_tabs_panel(ctx);
+                } else if FeatureFlag::AgentViewConversationListView.is_enabled() {
                     let is_showing = self.left_panel_view.as_ref(ctx).active_view()
                         == ToolPanelView::ConversationListView;
                     self.toggle_left_panel_view(
@@ -26829,7 +27079,11 @@ impl TypedActionView for Workspace {
                 }
             }
             OpenConversationListView => {
-                if FeatureFlag::AgentViewConversationListView.is_enabled() {
+                if Self::shows_projects_panel(ctx) {
+                    if !self.vertical_tabs_panel_open {
+                        self.toggle_vertical_tabs_panel(ctx);
+                    }
+                } else if FeatureFlag::AgentViewConversationListView.is_enabled() {
                     self.open_left_panel_view(&LeftPanelAction::ConversationListView, ctx);
                 }
             }
@@ -26884,44 +27138,7 @@ impl TypedActionView for Workspace {
             ExecuteDeleteConversation {
                 conversation_id,
                 terminal_view_id,
-            } => {
-                // Exit agent view first if this conversation is currently expanded.
-                // This must happen before updating BlocklistAIHistoryModel to avoid
-                // circular model references.
-                if let Some(controller) = ActiveAgentViewsModel::as_ref(ctx)
-                    .get_controller_for_conversation(*conversation_id, ctx)
-                {
-                    let succesfully_exited_agent_view =
-                        controller.update(ctx, |controller, ctx| {
-                            controller.exit_agent_view(ctx);
-                            !controller.is_active()
-                        });
-
-                    if !succesfully_exited_agent_view {
-                        ToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
-                            toast_stack.add_ephemeral_toast(
-                                DismissibleToast::error(
-                                    "Failed to delete conversation. Please exit the agent view and try again.".to_string(),
-                                ),
-                                window_id,
-                                ctx,
-                            );
-                        });
-                        return;
-                    }
-                }
-
-                conversation_utils::delete_conversation(*conversation_id, *terminal_view_id, ctx);
-
-                send_telemetry_from_ctx!(TelemetryEvent::ConversationListItemDeleted, ctx);
-                ToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
-                    toast_stack.add_ephemeral_toast(
-                        DismissibleToast::success("Conversation deleted".to_string()),
-                        window_id,
-                        ctx,
-                    );
-                });
-            }
+            } => self.delete_conversations([(*conversation_id, *terminal_view_id)], ctx),
             #[cfg(target_family = "wasm")]
             ToggleConversationTranscriptDetailsPanel => {
                 let is_open = !self
@@ -28869,6 +29086,14 @@ impl Workspace {
         let mut visible_tabs: Vec<(usize, RectF)> = Vec::with_capacity(self.tabs.len());
         for slot in self.tab_bar_slots() {
             match slot {
+                // Not painted, but the position cache keeps the last rect it was painted at.
+                TabBarSlot::Single { index } if self.is_tab_listed_as_conversation(index, ctx) => {}
+                TabBarSlot::Group {
+                    first_index,
+                    run_len,
+                    ..
+                } if (first_index..first_index + run_len)
+                    .all(|index| self.is_tab_listed_as_conversation(index, ctx)) => {}
                 TabBarSlot::Single { index } => {
                     if let Some(tab_position) =
                         ctx.element_position_by_id_at_last_frame(window_id, tab_position_id(index))
@@ -29635,27 +29860,21 @@ impl Workspace {
     ) -> usize {
         let midpoint_drag_y = (drag_position.min_y() + drag_position.max_y()) / 2.;
 
-        let maybe_above_tab = if current_index > 0 {
-            self.neighbor_drag_rect(current_index - 1, true, ctx)
-        } else {
-            None
-        };
-        if let Some(tab_position) = maybe_above_tab {
+        if let Some(above_index) = self.previous_tab_in_list(current_index, ctx)
+            && let Some(tab_position) = self.neighbor_drag_rect(above_index, true, ctx)
+        {
             let neighbor_midpoint_y = (tab_position.min_y() + tab_position.max_y()) / 2.;
             if midpoint_drag_y < neighbor_midpoint_y {
-                return current_index - 1;
+                return above_index;
             }
         }
 
-        let maybe_below_tab = if current_index < self.tabs.len() - 1 {
-            self.neighbor_drag_rect(current_index + 1, true, ctx)
-        } else {
-            None
-        };
-        if let Some(tab_position) = maybe_below_tab {
+        if let Some(below_index) = self.next_tab_in_list(current_index, ctx)
+            && let Some(tab_position) = self.neighbor_drag_rect(below_index, true, ctx)
+        {
             let neighbor_midpoint_y = (tab_position.min_y() + tab_position.max_y()) / 2.;
             if midpoint_drag_y > neighbor_midpoint_y {
-                return current_index + 1;
+                return below_index;
             }
         }
 
@@ -29944,8 +30163,9 @@ impl Workspace {
         // Swap toward the start of the bar: check the neighbor directly
         // before the group's first member. Do not allow the swap if pinned
         // states do not match.
-        if first > 0 && self.is_tab_effectively_pinned(&self.tabs[first - 1]) == group_pinned {
-            let before_index = first - 1;
+        if let Some(before_index) = self.previous_tab_in_list(first, ctx)
+            && self.is_tab_effectively_pinned(&self.tabs[before_index]) == group_pinned
+        {
             let neighbor_is_group = self.tabs[before_index].group_id.is_some();
             if let Some(rect) = self.group_swap_threshold_rect(before_index, is_vertical, ctx)
                 && start_anchor < swap_before_threshold(rect, neighbor_is_group)
@@ -29967,10 +30187,9 @@ impl Workspace {
         // pre-drain target index); `move_group_block` accounts for the
         // drain internally when `target > last`. Do not allow the swap if
         // pinned states do not match.
-        if last + 1 < self.tabs.len()
-            && self.is_tab_effectively_pinned(&self.tabs[last + 1]) == group_pinned
+        if let Some(after_index) = self.next_tab_in_list(last, ctx)
+            && self.is_tab_effectively_pinned(&self.tabs[after_index]) == group_pinned
         {
-            let after_index = last + 1;
             let neighbor_is_group = self.tabs[after_index].group_id.is_some();
             if let Some(rect) = self.group_swap_threshold_rect(after_index, is_vertical, ctx)
                 && end_anchor > swap_after_threshold(rect, neighbor_is_group)

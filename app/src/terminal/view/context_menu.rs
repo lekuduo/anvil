@@ -621,7 +621,7 @@ pub(crate) fn failed_command_for_local_agent(
 const LAST_LOCAL_AGENT_KEY: &str = "AnvilLastLocalAgent";
 
 /// The local agent last picked for natural language, Claude Code before any was.
-fn last_local_agent(app: &AppContext) -> Harness {
+pub(crate) fn last_local_agent(app: &AppContext) -> Harness {
     use warp_core::user_preferences::GetUserPreferences as _;
     app.private_user_preferences()
         .read_value(LAST_LOCAL_AGENT_KEY)
@@ -631,7 +631,7 @@ fn last_local_agent(app: &AppContext) -> Harness {
         .unwrap_or(Harness::Claude)
 }
 
-pub(super) fn remember_local_agent(harness: Harness, app: &AppContext) {
+pub(crate) fn remember_local_agent(harness: Harness, app: &AppContext) {
     use warp_core::user_preferences::GetUserPreferences as _;
     let _ = app.private_user_preferences().write_value(
         LAST_LOCAL_AGENT_KEY,
@@ -644,9 +644,7 @@ pub(super) fn remember_local_agent(harness: Harness, app: &AppContext) {
 /// Forking is where a conversation can change hands — the point of one is
 /// often to ask a different agent — so the choice is named rather than
 /// assumed. These are the agents the picker for a new conversation offers too.
-fn fork_harness_menu_items(
-    conversation_id: AIConversationId,
-) -> Vec<MenuItem<TerminalAction>> {
+fn fork_harness_menu_items(conversation_id: AIConversationId) -> Vec<MenuItem<TerminalAction>> {
     [
         (Harness::Claude, "Fork with Claude Code"),
         (Harness::Codex, "Fork with Codex"),

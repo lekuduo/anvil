@@ -198,6 +198,7 @@ use super::model::block::{
     BlockSection, BlocklistEnvVarMetadata, LONG_RUNNING_COMMAND_DURATION_MS,
 };
 use super::model::blocks::RichContentItem;
+use super::model::bootstrap::BootstrapStage;
 use super::model::completions::ShellCompletion;
 use super::model::rich_content::RichContentType;
 use super::model::secrets::RichContentSecretTooltipInfo;
@@ -17039,6 +17040,7 @@ impl TerminalView {
         if had_pending && !self.input.read(ctx, |input, _| input.has_pending_command()) {
             self.awaiting_pending_command_completion = true;
         }
+        self.update_agent_only(ctx);
     }
 
     // Try to execute the provided command. If we cannot execute it now, set it as the pending
@@ -17078,6 +17080,27 @@ impl TerminalView {
                 me.hide_slow_bootstrap_banner(ctx);
             },
         )
+    }
+
+    /// Whether the user ran anything here, in this session or one it was restored from.
+    pub(crate) fn has_run_a_command(&self) -> bool {
+        let model = self.model.lock();
+        let (startup_blocks, other_blocks): (Vec<_>, Vec<_>) =
+            model.block_list().blocks().iter().partition(|block| {
+                !block.is_restored()
+                    && block.bootstrap_stage() != BootstrapStage::PostBootstrapPrecmd
+            });
+        // What the user's rc files print is kept as a command. Once restored, nothing but its text
+        // tells it from one the user ran.
+        let startup_output: HashSet<String> = startup_blocks
+            .into_iter()
+            .map(|block| block.command_to_string().trim().to_owned())
+            .collect();
+        other_blocks
+            .into_iter()
+            .filter(|block| !block.is_in_band_command_block())
+            .map(|block| block.command_to_string().trim().to_owned())
+            .any(|command| !command.is_empty() && !startup_output.contains(&command))
     }
 
     pub fn is_login_shell_bootstrapped(&self) -> bool {
@@ -22981,6 +23004,13 @@ impl TerminalView {
                     // For child agents, ESC navigates to the parent first;
                     // run this before any can-exit gating.
                     if self.try_navigate_to_parent_conversation(ctx) {
+                        return;
+                    }
+
+                    // With no terminal to go back to, escape interrupts the agent, as it does in
+                    // the agent's own interface.
+                    if self.agent_view_controller.as_ref(ctx).is_agent_only() {
+                        self.cancel_active_acp_turn(ctx);
                         return;
                     }
 

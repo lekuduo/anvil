@@ -1734,7 +1734,7 @@ impl BlockList {
             conversation_id,
             is_cloud,
         });
-        if !self.active_block().finished() {
+        if !self.active_block().finished() && !self.is_startup_outside_conversation() {
             if attach_to_terminal {
                 self.active_block_mut()
                     .add_attached_conversation_id(conversation_id);
@@ -1742,6 +1742,12 @@ impl BlockList {
                 self.active_block_mut().set_conversation_id(conversation_id);
             }
         }
+    }
+
+    /// Whether the shell is still starting next to a conversation it isn't part of. Only a cloud
+    /// conversation's startup is the agent's own.
+    fn is_startup_outside_conversation(&self) -> bool {
+        !self.bootstrap_stage.is_done() && !self.is_cloud_conversation_context()
     }
 
     /// Clears the active conversation association without changing transcript scope.
@@ -2871,6 +2877,9 @@ impl BlockList {
         restored_block_was_local: Option<bool>,
     ) {
         let honor_ps1 = self.honor_ps1;
+        let conversation_id = self
+            .active_conversation_id()
+            .filter(|_| !self.is_startup_outside_conversation());
         let mut block = Block::new(
             block_id,
             self.block_size(),
@@ -2884,7 +2893,7 @@ impl BlockList {
             honor_ps1,
             self.obfuscate_secrets,
             self.is_ai_ugc_telemetry_enabled,
-            self.active_conversation_id(),
+            conversation_id,
         );
         if let Some(is_local) = restored_block_was_local {
             block.set_restored_block_was_local(is_local);

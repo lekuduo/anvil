@@ -6,12 +6,13 @@ use warpui::keymap::Keystroke;
 use warpui::{EntityId, SingletonEntity, ViewContext};
 
 use crate::TelemetryEvent;
+use crate::ai::acp_session::conversation_harness;
 use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::blocklist::BlocklistAIHistoryModel;
 use crate::ai::blocklist::agent_view::{
     AgentViewEntryBlock, AgentViewEntryBlockEvent, AgentViewEntryBlockParams, AgentViewEntryOrigin,
-    AutoTriggerBehavior, DismissalStrategy, ENTER_OR_EXIT_CONFIRMATION_WINDOW, EnterAgentViewError,
-    EphemeralMessage,
+    AgentViewState, AutoTriggerBehavior, DismissalStrategy, ENTER_OR_EXIT_CONFIRMATION_WINDOW,
+    EnterAgentViewError, EphemeralMessage,
 };
 use crate::ai::blocklist::history_model::CloudConversationData;
 use crate::global_resource_handles::GlobalResourceHandlesProvider;
@@ -224,6 +225,26 @@ impl TerminalView {
         }
     }
 
+    /// Works out whether this pane is only for the local agent it shows: one that was opened as a
+    /// conversation, in a terminal the user has not run anything in.
+    pub(super) fn update_agent_only(&mut self, ctx: &mut ViewContext<Self>) {
+        let was_opened_as_conversation =
+            match self.agent_view_controller.as_ref(ctx).agent_view_state() {
+                AgentViewState::Active {
+                    conversation_id,
+                    origin:
+                        AgentViewEntryOrigin::ConversationListView
+                        | AgentViewEntryOrigin::RestoreExistingConversation,
+                    ..
+                } => conversation_harness(conversation_id, ctx).is_some(),
+                AgentViewState::Active { .. } | AgentViewState::Inactive => false,
+            };
+        let is_agent_only = was_opened_as_conversation && !self.has_run_a_command();
+        self.agent_view_controller.update(ctx, |controller, ctx| {
+            controller.set_agent_only(is_agent_only, ctx);
+        });
+    }
+
     pub(super) fn try_enter_agent_view(
         &mut self,
         initial_prompt: Option<String>,
@@ -246,6 +267,7 @@ impl TerminalView {
         let conversation_id = self.agent_view_controller.update(ctx, |controller, ctx| {
             controller.try_enter_agent_view(conversation_id, origin.clone(), ctx)
         })?;
+        self.update_agent_only(ctx);
 
         // Associate pending context blocks with the new conversation so they remain
         // visible in the agent view. This must happen after the conversation is created

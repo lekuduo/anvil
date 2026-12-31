@@ -1,5 +1,6 @@
 use warpui::{SingletonEntity, View, ViewContext};
 
+use crate::ai::acp_session::conversation_harness;
 use crate::ai::agent::conversation::AIConversationId;
 use crate::ai::blocklist::{BeginConversationRenameError, BlocklistAIHistoryModel};
 use crate::server::server_api::ServerApiProvider;
@@ -18,8 +19,8 @@ const CONVERSATION_NOT_READY_MESSAGE: &str =
 
 /// Renames a conversation locally and triggers a conversation rename on the server.
 ///
-/// Renaming is only exposed for open conversations, so the conversation is expected
-/// to already be loaded in the history model.
+/// A conversation held by a local agent is renamed on this machine only, and need not be open.
+/// Any other is expected to already be loaded in the history model.
 pub(crate) fn rename_conversation<T: View>(
     conversation_id: AIConversationId,
     title: String,
@@ -35,6 +36,10 @@ pub(crate) fn rename_conversation<T: View>(
             return;
         }
     };
+    if conversation_harness(&conversation_id, ctx).is_some() {
+        rename_local_conversation(conversation_id, title, ctx);
+        return;
+    }
     if BlocklistAIHistoryModel::as_ref(ctx)
         .conversation(&conversation_id)
         .is_some_and(|conversation| conversation.is_empty())
@@ -119,6 +124,27 @@ pub(crate) fn rename_conversation<T: View>(
             }
         },
     );
+}
+
+/// Renames a conversation held by a local agent, which is stored only on this machine.
+fn rename_local_conversation<T: View>(
+    conversation_id: AIConversationId,
+    title: String,
+    ctx: &mut ViewContext<T>,
+) {
+    let was_renamed = BlocklistAIHistoryModel::handle(ctx).update(ctx, |history, ctx| {
+        history.rename_local_conversation(conversation_id, title, ctx)
+    });
+    if !was_renamed {
+        let window_id = ctx.window_id();
+        ToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
+            toast_stack.add_ephemeral_toast(
+                DismissibleToast::error(CONVERSATION_NOT_FOUND_MESSAGE.to_owned()),
+                window_id,
+                ctx,
+            );
+        });
+    }
 }
 
 /// Returns whether the conversation's current local title already matches `title`,

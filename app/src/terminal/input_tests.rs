@@ -31,6 +31,7 @@ use workflows::workflow::{Argument, ArgumentType, Workflow};
 
 use super::*;
 use crate::ai::AIRequestUsageModel;
+use crate::ai::acp_sessions::AcpSessions;
 use crate::ai::active_agent_views_model::ActiveAgentViewsModel;
 use crate::ai::agent::conversation::ConversationStatus;
 use crate::ai::agent::task::TaskId;
@@ -72,9 +73,7 @@ use crate::settings::{
     PrivacySettings, PromptSubmissionMode,
 };
 use crate::settings_view::keybindings::KeybindingChangedNotifier;
-#[cfg(windows)]
-use crate::system::SystemInfo;
-use crate::system::SystemStats;
+use crate::system::{SystemInfo, SystemStats};
 use crate::terminal::TerminalView;
 use crate::terminal::alt_screen_reporting::AltScreenReporting;
 use crate::terminal::block_list_viewport::ScrollPosition;
@@ -189,6 +188,62 @@ fn pending_command_waits_for_final_bootstrap_precmd() {
 }
 
 #[test]
+fn has_run_a_command_only_once_the_user_runs_one() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let terminal = add_window_with_bootstrapped_terminal(&mut app, None, None).await;
+        finish_bootstrap_precmd(&terminal, &mut app);
+
+        terminal.read(&app, |terminal, _| {
+            assert!(!terminal.has_run_a_command());
+            terminal.model.lock().simulate_block("ls", "file");
+            assert!(terminal.has_run_a_command());
+        });
+    });
+}
+
+#[test]
+fn an_agent_only_pane_stays_with_its_conversation() {
+    let _agent_view = FeatureFlag::AgentView.override_enabled(true);
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let terminal = add_window_with_bootstrapped_terminal(&mut app, None, None).await;
+        let controller =
+            terminal.read(&app, |terminal, _| terminal.agent_view_controller().clone());
+        terminal.update(&mut app, |terminal, ctx| {
+            terminal.enter_agent_view_for_new_conversation(
+                None,
+                AgentViewEntryOrigin::ConversationListView,
+                ctx,
+            );
+        });
+        let first = terminal.read(&app, |terminal, ctx| terminal.active_conversation_id(ctx));
+
+        controller.update(&mut app, |controller, ctx| {
+            controller.set_agent_only(true, ctx);
+            controller.exit_agent_view(ctx);
+            assert!(controller.is_active());
+        });
+
+        // Moving on to another conversation doesn't go through the terminal.
+        controller.update(&mut app, |controller, ctx| {
+            controller
+                .try_enter_agent_view(None, AgentViewEntryOrigin::ConversationListView, ctx)
+                .unwrap();
+        });
+        let second = terminal.read(&app, |terminal, ctx| terminal.active_conversation_id(ctx));
+        assert!(second.is_some());
+        assert_ne!(first, second);
+
+        controller.update(&mut app, |controller, ctx| {
+            controller.set_agent_only(false, ctx);
+            controller.exit_agent_view(ctx);
+            assert!(!controller.is_active());
+        });
+    });
+}
+
+#[test]
 fn unshared_terminal_executes_command_locally() {
     App::test((), |mut app| async move {
         initialize_app(&mut app);
@@ -209,24 +264,26 @@ fn unshared_terminal_executes_command_locally() {
     });
 }
 
+fn finish_bootstrap_block(terminal: &TerminalView) {
+    let mut model = terminal.model.lock();
+    let session_id = model.block_list().active_block().session_id().unwrap();
+    let completion_metadata = CompletionMetadata::default();
+    model.command_finished(CommandFinishedValue {
+        completion_metadata: completion_metadata.clone(),
+        session_id: Some(session_id.as_u64()),
+    });
+    model.precmd_with_completion_metadata(PrecmdValue {
+        completion_metadata,
+        prompt_metadata: PromptMetadata {
+            session_id: Some(session_id.as_u64()),
+            ..Default::default()
+        },
+    });
+}
+
 fn finish_bootstrap_precmd(terminal: &ViewHandle<TerminalView>, app: &mut App) {
     terminal.update(app, |terminal, ctx| {
-        {
-            let mut model = terminal.model.lock();
-            let session_id = model.block_list().active_block().session_id().unwrap();
-            let completion_metadata = CompletionMetadata::default();
-            model.command_finished(CommandFinishedValue {
-                completion_metadata: completion_metadata.clone(),
-                session_id: Some(session_id.as_u64()),
-            });
-            model.precmd_with_completion_metadata(PrecmdValue {
-                completion_metadata,
-                prompt_metadata: PromptMetadata {
-                    session_id: Some(session_id.as_u64()),
-                    ..Default::default()
-                },
-            });
-        }
+        finish_bootstrap_block(terminal);
         terminal.model_event_dispatcher().update(ctx, |_, ctx| {
             ctx.emit(ModelEvent::BootstrapPrecmdDone);
         });
@@ -699,6 +756,8 @@ pub fn initialize_app(app: &mut App) {
     app.add_singleton_model(|_| KeybindingChangedNotifier::new());
     app.add_singleton_model(TerminalKeybindings::new);
     app.add_singleton_model(|_| ActiveSession::default());
+    app.add_singleton_model(|_| AcpSessions::new());
+    app.add_singleton_model(SystemInfo::new);
     app.add_singleton_model(|ctx| {
         AIRequestUsageModel::new_for_test(ServerApiProvider::as_ref(ctx).get_ai_client(), ctx)
     });

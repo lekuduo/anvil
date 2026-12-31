@@ -256,7 +256,9 @@ impl TerminalView {
         let is_ambient_agent = self.is_ambient_agent_session(app);
         let has_parent_terminal = (is_ambient_agent && self.is_nested_cloud_mode(app))
             || (!is_ambient_agent && !is_transcript_viewer);
-        let is_fullscreen_agent_view = self.agent_view_controller.as_ref(app).is_fullscreen();
+        let agent_view_controller = self.agent_view_controller.as_ref(app);
+        let has_parent_terminal = has_parent_terminal && !agent_view_controller.is_agent_only();
+        let is_fullscreen_agent_view = agent_view_controller.is_fullscreen();
 
         if in_nav_stack || (is_fullscreen_agent_view && has_parent_terminal) {
             Flex::row()

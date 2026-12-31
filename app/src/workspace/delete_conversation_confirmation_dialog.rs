@@ -37,11 +37,43 @@ pub fn init(app: &mut AppContext) {
 
 const DIALOG_WIDTH: f32 = 460.;
 
-#[derive(Clone)]
-pub struct DeleteConversationDialogSource {
+#[derive(Clone, Debug)]
+pub struct ConversationToDelete {
     pub conversation_id: AIConversationId,
     pub conversation_title: String,
     pub terminal_view_id: Option<warpui::EntityId>,
+}
+
+#[derive(Clone)]
+pub struct DeleteConversationDialogSource {
+    pub conversations: Vec<ConversationToDelete>,
+    /// How many of the requested conversations are left out for still being in progress.
+    pub in_progress_count: usize,
+}
+
+impl DeleteConversationDialogSource {
+    fn title(&self) -> String {
+        match self.conversations.as_slice() {
+            [conversation] => format!("Delete '{}'?", conversation.conversation_title),
+            conversations => format!("Delete {} conversations?", conversations.len()),
+        }
+    }
+
+    fn description(&self) -> String {
+        let subject = match self.conversations.as_slice() {
+            [_] => "This conversation",
+            _ => "These conversations",
+        };
+        let mut description =
+            format!("{subject} will be permanently deleted. This action cannot be undone.");
+        if self.in_progress_count > 0 {
+            description.push_str(&format!(
+                " {} still in progress will be kept.",
+                self.in_progress_count
+            ));
+        }
+        description
+    }
 }
 
 pub struct DeleteConversationConfirmationDialog {
@@ -99,18 +131,18 @@ impl View for DeleteConversationConfirmationDialog {
             .with_margin_right(12.)
             .finish();
 
-        let title = self
+        let title = self.source.as_ref().map_or_else(
+            || "Delete conversation?".to_owned(),
+            DeleteConversationDialogSource::title,
+        );
+        let description = self
             .source
             .as_ref()
-            .map(|s| format!("Delete '{}'?", s.conversation_title))
-            .unwrap_or_else(|| "Delete conversation?".into());
+            .map(DeleteConversationDialogSource::description);
 
         let dialog = Dialog::new(
             title,
-            Some(
-                "This conversation will be permanently deleted. This action cannot be undone."
-                    .into(),
-            ),
+            description,
             UiComponentStyles {
                 width: Some(DIALOG_WIDTH),
                 ..dialog_styles(appearance)

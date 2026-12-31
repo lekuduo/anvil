@@ -32,6 +32,7 @@ use super::child_agent::{
 };
 use super::*;
 use crate::ai::AIRequestUsageModel;
+use crate::ai::acp_sessions::AcpSessions;
 use crate::ai::active_agent_views_model::ActiveAgentViewsModel;
 use crate::ai::agent::StartAgentExecutionMode;
 use crate::ai::agent::api::ServerConversationToken;
@@ -732,6 +733,7 @@ fn initialize_app_with_streamer(
     app.add_singleton_model(NotebookManager::mock);
     app.add_singleton_model(shared_session::manager::Manager::new);
     app.add_singleton_model(|_| ActiveSession::default());
+    app.add_singleton_model(|_| AcpSessions::new());
     let global_resources = GlobalResourceHandles::mock(app);
     app.add_singleton_model(|_| GlobalResourceHandlesProvider::new(global_resources.clone()));
     app.add_singleton_model(|_| KeybindingChangedNotifier::new());

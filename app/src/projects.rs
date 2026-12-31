@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::SyncSender;
 
 use chrono::Utc;
@@ -15,8 +15,10 @@ pub enum ProjectEvent {
         #[expect(unused, reason = "TODO(jparker): #pod-code-mode wip")]
         path: PathBuf,
     },
-    #[expect(unused, reason = "TODO(jparker): #pod-code-mode wip")]
-    Removed { path: PathBuf },
+    Removed {
+        #[expect(unused, reason = "TODO(jparker): #pod-code-mode wip")]
+        path: PathBuf,
+    },
     #[expect(unused, reason = "TODO(jparker): #pod-code-mode wip")]
     Updated { path: PathBuf },
 }
@@ -72,6 +74,24 @@ impl ProjectManagementModel {
         };
         self.save_project(project);
         ctx.emit(ProjectEvent::Added { path });
+    }
+
+    /// Remove a project from the list. Files and conversations under its path are left untouched.
+    pub fn remove_project(&mut self, path: &Path, ctx: &mut ModelContext<Self>) {
+        let Some(project) = self.projects.remove(path) else {
+            return;
+        };
+        if let Some(sender) = &self.model_event_sender {
+            let event = ModelEvent::DeleteProject { path: project.path };
+            if let Err(err) = sender.send(event) {
+                report_error!(
+                    anyhow::Error::new(err).context("Failed to delete project from database")
+                );
+            }
+        }
+        ctx.emit(ProjectEvent::Removed {
+            path: path.to_path_buf(),
+        });
     }
 
     pub fn all_projects(&self) -> impl Iterator<Item = &Project> {

@@ -135,3 +135,15 @@ fn test_human_readable_approx_duration() {
         "9 years ago".to_owned()
     );
 }
+
+#[test]
+fn test_compact_duration() {
+    assert_eq!(compact_duration(Duration::seconds(-5)), "now");
+    assert_eq!(compact_duration(Duration::seconds(59)), "now");
+    assert_eq!(compact_duration(Duration::minutes(5)), "5m");
+    assert_eq!(compact_duration(Duration::hours(23)), "23h");
+    assert_eq!(compact_duration(Duration::days(6)), "6d");
+    assert_eq!(compact_duration(Duration::days(15)), "2w");
+    assert_eq!(compact_duration(Duration::days(40)), "1mo");
+    assert_eq!(compact_duration(Duration::days(800)), "2y");
+}

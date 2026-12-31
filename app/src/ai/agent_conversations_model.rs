@@ -1729,6 +1729,9 @@ impl AgentConversationsModel {
                         task.title = title.clone();
                     }
                 }
+                if let Some(metadata) = self.conversations.get_mut(conversation_id) {
+                    metadata.nav_data.title = title.clone();
+                }
 
                 ctx.emit(AgentConversationsModelEvent::ConversationUpdated {
                     kind: ConversationUpdateKind::TitleChanged,

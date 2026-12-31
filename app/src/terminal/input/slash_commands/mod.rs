@@ -468,7 +468,8 @@ impl Input {
                     } else {
                         format!("/{name} ")
                     };
-                    self.editor.update(ctx, |editor, ctx| editor.set_buffer_text(&text, ctx));
+                    self.editor
+                        .update(ctx, |editor, ctx| editor.set_buffer_text(&text, ctx));
                     self.close_slash_commands_menu(ctx);
                     return;
                 }
@@ -493,12 +494,14 @@ impl Input {
     /// Starts `launch` as a local agent in a new conversation and shows it.
     ///
     /// `initial_prompt` is asked as the conversation's first question, for an
-    /// agent started to answer something the user already typed.
+    /// agent started to answer something the user already typed. The agent works in
+    /// `working_directory`, or where the terminal is if that is `None`.
     pub(crate) fn start_acp_agent(
         &mut self,
         launch: &crate::ai::acp_session::AcpLaunch,
         initial_prompt: Option<String>,
         origin: AgentViewEntryOrigin,
+        working_directory: Option<PathBuf>,
         ctx: &mut ViewContext<Self>,
     ) {
         fn show_error_toast(message: String, ctx: &mut ViewContext<Input>) {
@@ -513,7 +516,7 @@ impl Input {
             "starting an ACP agent: {agent_command} env={:?}",
             launch.env
         );
-        let cwd = self.acp_working_directory(ctx);
+        let cwd = working_directory.unwrap_or_else(|| self.acp_working_directory(ctx));
         let terminal_surface_id = self.terminal_view_id;
         // The conversation comes first so the agent renders into a
         // task that exists; actions naming an unknown task are dropped.
@@ -544,13 +547,11 @@ impl Input {
         let controller = self.ai_controller.clone();
 
         match crate::ai::acp_session::AcpSessionModel::spawn_agent(
-            launch,
-            task_id,
-            /*needs_task*/ true,
-            cwd,
+            launch, task_id, /*needs_task*/ true, cwd,
             // A session started here is a new one; there is no
             // earlier session this is continuing.
-            /*resume*/ None,
+            /*resume*/
+            None,
         ) {
             Ok(pending) => {
                 let session = ctx.add_model(|ctx| {
@@ -566,10 +567,9 @@ impl Input {
                 });
                 // Each agent keeps its own conversation, so starting
                 // one does not silence another already running.
-                crate::ai::acp_sessions::AcpSessions::handle(ctx)
-                    .update(ctx, |sessions, ctx| {
-                        sessions.insert(conversation_id, session.clone(), ctx)
-                    });
+                crate::ai::acp_sessions::AcpSessions::handle(ctx).update(ctx, |sessions, ctx| {
+                    sessions.insert(conversation_id, session.clone(), ctx)
+                });
 
                 // The conversation is created behind the terminal, so
                 // without this the agent would be running and invisible
@@ -653,6 +653,7 @@ impl Input {
                     &launch,
                     None,
                     AgentViewEntryOrigin::SlashCommand { trigger },
+                    None,
                     ctx,
                 );
             }
@@ -720,13 +721,11 @@ impl Input {
                 let task_id = acp_bridge::TaskId(warp_task_id.to_string());
 
                 match crate::ai::acp_session::AcpSessionModel::spawn_agent(
-                    &launch,
-                    task_id,
-                    /*needs_task*/ true,
-                    cwd,
+                    &launch, task_id, /*needs_task*/ true, cwd,
                     // A session started here is a new one; there is no
                     // earlier session this is continuing.
-                    /*resume*/ None,
+                    /*resume*/
+                    None,
                 ) {
                     Ok(pending) => {
                         let stream_id = crate::ai::blocklist::ResponseStreamId::for_acp_session();
@@ -1439,7 +1438,7 @@ impl Input {
                     initial_prompt: argument.cloned(),
                     initial_attachments,
                     destination,
-                                    acp_harness: None,
+                    acp_harness: None,
                 });
             }
             SlashCommandKind::ForkFrom => {
@@ -1492,7 +1491,7 @@ impl Input {
                     initial_prompt: argument.cloned(),
                     initial_attachments,
                     destination,
-                                    acp_harness: None,
+                    acp_harness: None,
                 });
             }
             SlashCommandKind::ForkAndCompact => {
@@ -1519,7 +1518,7 @@ impl Input {
                     initial_prompt: argument.cloned(),
                     initial_attachments: vec![],
                     destination,
-                                    acp_harness: None,
+                    acp_harness: None,
                 });
             }
             SlashCommandKind::CompactAnd => {

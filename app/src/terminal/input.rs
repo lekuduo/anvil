@@ -5926,7 +5926,7 @@ impl Input {
                     initial_prompt: None,
                     initial_attachments: vec![],
                     destination,
-                                    acp_harness: None,
+                    acp_harness: None,
                 });
 
                 let is_in_agent_view = FeatureFlag::AgentView.is_enabled()
@@ -6501,8 +6501,7 @@ impl Input {
         else {
             return false;
         };
-        let Some(session) = self.held_acp_session(conversation_id, ctx)
-        else {
+        let Some(session) = self.held_acp_session(conversation_id, ctx) else {
             return false;
         };
         session
@@ -6546,6 +6545,26 @@ impl Input {
             AgentViewEntryOrigin::Input {
                 was_prompt_autodetected,
             },
+            None,
+            ctx,
+        );
+    }
+
+    /// Starts `harness` in a new conversation that works in `directory`.
+    pub(crate) fn start_local_agent_in_directory(
+        &mut self,
+        harness: warp_cli::agent::Harness,
+        directory: PathBuf,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let Some(launch) = crate::ai::acp_session::acp_launch_for(harness) else {
+            return;
+        };
+        self.start_acp_agent(
+            &launch,
+            None,
+            AgentViewEntryOrigin::ConversationListView,
+            Some(directory),
             ctx,
         );
     }
@@ -7695,14 +7714,19 @@ impl Input {
 
                 if let AISettingsChangedEvent::IsAnyAIEnabled { .. } = event {
                     let is_input_buffer_empty = self.editor.as_ref(ctx).buffer_text(ctx).is_empty();
-                    // If there is no AI enabled, ensure input is locked in command mode.
-                    if !ai_settings.as_ref(ctx).is_any_ai_enabled(ctx) {
+                    // If there is no AI enabled, ensure input is in command mode. Local agents
+                    // don't depend on Warp's AI, so neither their conversations nor the detection
+                    // that offers them in the terminal are affected.
+                    if !ai_settings.as_ref(ctx).is_any_ai_enabled(ctx)
+                        && !self.is_held_by_local_agent(ctx)
+                    {
                         self.ai_input_model.update(ctx, |input_model, ctx| {
                             input_model.set_input_config(
                                 InputConfig {
                                     input_type: InputType::Shell,
                                     is_locked: true,
-                                },
+                                }
+                                .unlocked_if_autodetection_enabled(false, ctx),
                                 is_input_buffer_empty,
                                 None,
                                 ctx,
@@ -11185,6 +11209,7 @@ impl Input {
                         || is_agent_view_active
                         || is_cli_agent_bash_mode_input_open)
                     && !is_agent_in_control_or_tagged_in
+                    && !self.agent_view_controller.as_ref(ctx).is_agent_only()
                     && self.prefix_mode(ctx) != InputPrefixMode::CloudHandoff
                 {
                     let buffer_text = self.buffer_text(ctx);
@@ -12012,9 +12037,7 @@ impl Input {
         // If AI is disabled, attachment isn't possible. Warp's switch is about
         // Warp's own agent; a conversation held by a local agent takes
         // attachments either way.
-        if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx)
-            && !self.is_held_by_local_agent(ctx)
-        {
+        if !AISettings::as_ref(ctx).is_any_ai_enabled(ctx) && !self.is_held_by_local_agent(ctx) {
             self.insert_clipboard_text_content(ctx, content);
             return;
         }
@@ -15395,11 +15418,7 @@ impl Input {
 
         let cwd = self.acp_working_directory(ctx);
         let pending = crate::ai::acp_session::AcpSessionModel::spawn_agent(
-            launch,
-            task_id,
-            /*needs_task*/ true,
-            cwd,
-            /*resume*/ None,
+            launch, task_id, /*needs_task*/ true, cwd, /*resume*/ None,
         )?;
         let controller = self.ai_controller.clone();
         let session = ctx.add_model(|ctx| {
@@ -15468,7 +15487,8 @@ impl Input {
             cwd,
             // A fork starts its own session: the agent being asked here may
             // not even be the one the source was held with.
-            /*resume*/ None,
+            /*resume*/
+            None,
         )?;
 
         let stream_id = crate::ai::blocklist::ResponseStreamId::for_acp_session();
@@ -15525,7 +15545,11 @@ impl Input {
         // With the menu open on a match, Enter picks that match: what is typed
         // so far is usually a prefix of it rather than the command itself.
         if self.suggestions_mode_model.as_ref(ctx).is_slash_commands()
-            && self.inline_slash_commands_view.as_ref(ctx).result_count(ctx) > 0
+            && self
+                .inline_slash_commands_view
+                .as_ref(ctx)
+                .result_count(ctx)
+                > 0
         {
             return false;
         }
@@ -15539,7 +15563,11 @@ impl Input {
         self.ai_context_model
             .as_ref(app)
             .selected_conversation_id(app)
-            .and_then(|id| crate::ai::acp_sessions::AcpSessions::as_ref(app).get(&id).cloned())
+            .and_then(|id| {
+                crate::ai::acp_sessions::AcpSessions::as_ref(app)
+                    .get(&id)
+                    .cloned()
+            })
             .is_some_and(|session| {
                 crate::ai::acp_session::is_skill_command(session.as_ref(app).harness(), name)
             })
@@ -15573,8 +15601,7 @@ impl Input {
         };
         // A restored conversation's agent is started on the first thing
         // addressed to it, a command as much as a question.
-        let session = match self.held_acp_session(conversation_id, ctx)
-        {
+        let session = match self.held_acp_session(conversation_id, ctx) {
             Some(session) => session,
             None => match self.reattach_acp_session(conversation_id, ctx) {
                 Some(session) => session,
@@ -15672,7 +15699,9 @@ impl Input {
         // images, which may exist only in memory, by content.
         let attachments = self
             .ai_context_model
-            .update(ctx, |context_model, ctx| context_model.take_pending_attachments(ctx))
+            .update(ctx, |context_model, ctx| {
+                context_model.take_pending_attachments(ctx)
+            })
             .into_iter()
             .map(|attachment| match attachment {
                 PendingAttachment::Image(image) => acp_bridge::session::PromptAttachment::Image {
@@ -15754,7 +15783,10 @@ impl Input {
         ) {
             Ok(pending) => pending,
             Err(error) => {
-                log::warn!("could not continue {conversation_id:?} with {}: {error}", launch.title);
+                log::warn!(
+                    "could not continue {conversation_id:?} with {}: {error}",
+                    launch.title
+                );
                 return None;
             }
         };
@@ -16128,6 +16160,10 @@ impl Input {
         // - read-only viewers in shared sessions.
         // - long-running commands with an agent tagged in or in control.
         // - local -> cloud handoff prompts (these must be agent mode prompts)
+        // - panes that are only for their agent
+        if self.agent_view_controller.as_ref(ctx).is_agent_only() {
+            return true;
+        }
         let terminal_model = self.model.lock();
         let active_block = terminal_model.block_list().active_block();
         terminal_model.shared_session_status().is_reader()

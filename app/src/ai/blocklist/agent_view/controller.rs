@@ -37,6 +37,8 @@ pub enum ExitAgentViewError {
     ConversationViewer,
     #[error("Cannot exit cloud agent.")]
     AmbientAgent,
+    #[error("This conversation has no terminal to go back to.")]
+    AgentOnly,
 }
 
 /// The display mode for an active agent view.
@@ -359,6 +361,8 @@ pub struct AgentViewController {
     /// Set during terminal pane attach; used for pane-group-scoped visibility checks.
     pane_group_id: Option<EntityId>,
     agent_view_state: AgentViewState,
+    /// Whether the pane is only for its agent, with a terminal the user never sees.
+    is_agent_only: bool,
     ephemeral_message_model: ModelHandle<EphemeralMessageModel>,
     pending_confirmation: Option<PendingConfirmation>,
     pending_confirmation_abort_handle: Option<SpawnedFutureHandle>,
@@ -390,6 +394,7 @@ impl AgentViewController {
             terminal_view_id,
             pane_group_id: None,
             agent_view_state: AgentViewState::Inactive,
+            is_agent_only: false,
             ephemeral_message_model,
             pending_confirmation: None,
             pending_confirmation_abort_handle: None,
@@ -444,6 +449,10 @@ impl AgentViewController {
     /// This is used to determine both whether the escape key should work
     /// and whether the escape keybinding should be displayed.
     pub fn can_exit_agent_view(&self) -> Result<(), ExitAgentViewError> {
+        if self.is_agent_only() {
+            return Err(ExitAgentViewError::AgentOnly);
+        }
+
         let model = self.terminal_model.lock();
 
         let is_fullscreen_with_long_running = self.agent_view_state.is_fullscreen()
@@ -466,6 +475,17 @@ impl AgentViewController {
         }
 
         Ok(())
+    }
+
+    pub fn is_agent_only(&self) -> bool {
+        self.is_agent_only && self.agent_view_state.is_fullscreen()
+    }
+
+    pub(crate) fn set_agent_only(&mut self, is_agent_only: bool, ctx: &mut ModelContext<Self>) {
+        if self.is_agent_only != is_agent_only {
+            self.is_agent_only = is_agent_only;
+            ctx.notify();
+        }
     }
 
     /// If set, indicates the user attempted to exit an in-progress conversation and we are
@@ -919,8 +939,11 @@ impl AgentViewController {
     ) {
         self.clear_new_conversation_keybinding_confirmation(ctx);
         // Check if exiting agent view is allowed.
-        if self.can_exit_agent_view().is_err() {
-            return;
+        match self.can_exit_agent_view() {
+            Ok(()) => {}
+            // Another conversation takes this one's place, so the terminal stays out of sight.
+            Err(ExitAgentViewError::AgentOnly) if is_exit_before_new_entrance => {}
+            Err(_) => return,
         }
 
         let AgentViewState::Active {

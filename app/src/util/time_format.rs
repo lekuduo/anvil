@@ -36,6 +36,29 @@ pub fn format_approx_duration_from_now_utc(datetime: DateTime<Utc>) -> String {
     human_readable_approx_duration(Utc::now().sub(datetime), false)
 }
 
+/// Takes a time in UTC and formats how long ago it occurred for narrow layouts, e.g. "3h" or "2w".
+pub fn format_compact_duration_from_now_utc(datetime: DateTime<Utc>) -> String {
+    compact_duration(Utc::now().sub(datetime))
+}
+
+fn compact_duration(duration: Duration) -> String {
+    let ms = duration.num_milliseconds() as f64;
+    [
+        (YEAR_TO_MS, "y"),
+        (MONTH_TO_MS, "mo"),
+        (WEEK_TO_MS, "w"),
+        (DAY_TO_MS, "d"),
+        (HOUR_TO_MS, "h"),
+        (MIN_TO_MS, "m"),
+    ]
+    .into_iter()
+    .find(|(unit_ms, _)| ms >= *unit_ms)
+    .map_or_else(
+        || "now".to_owned(),
+        |(unit_ms, unit)| format!("{}{unit}", (ms / unit_ms) as i64),
+    )
+}
+
 /// Format a duration into a human-readable string, e.g. "3.14 sec".
 /// Compared to [`human_readable_approx_duration`], this method is for higher-precision, smaller
 /// values.

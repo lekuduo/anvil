@@ -29,6 +29,8 @@ pub struct AgentShortcutsViewContext {
     pub is_cloud_agent: bool,
     /// True once the user has submitted the first prompt.
     pub has_submitted_first_prompt: bool,
+    /// Whether escape interrupts the agent, for want of a terminal to go back to.
+    pub is_agent_only: bool,
 }
 
 #[derive(Default)]
@@ -239,7 +241,11 @@ pub fn render_agent_shortcuts_view(
                 key: "escape".to_owned(),
                 ..Default::default()
             },
-            text: "go back to terminal".into(),
+            text: if context.is_agent_only {
+                "interrupt agent".into()
+            } else {
+                "go back to terminal".into()
+            },
             ..Default::default()
         },
         app,

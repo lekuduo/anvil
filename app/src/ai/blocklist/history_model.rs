@@ -871,6 +871,24 @@ impl BlocklistAIHistoryModel {
         });
     }
 
+    /// Retitles a conversation that Warp's servers know nothing of, whether or not it is open.
+    /// Returns false if there is no such conversation.
+    pub(crate) fn rename_local_conversation(
+        &mut self,
+        conversation_id: AIConversationId,
+        title: String,
+        ctx: &mut ModelContext<Self>,
+    ) -> bool {
+        if !self.conversations_by_id.contains_key(&conversation_id) {
+            let Some(mut conversation) = self.load_conversation_from_db(&conversation_id) else {
+                return false;
+            };
+            conversation.update_conversation_title(title.clone(), ctx);
+        }
+        self.apply_conversation_title(conversation_id, title, ctx);
+        true
+    }
+
     /// Applies a conversation title locally and notifies title observers.
     pub(crate) fn apply_conversation_title(
         &mut self,
@@ -884,10 +902,6 @@ impl BlocklistAIHistoryModel {
         if let Some(conversation) = self.conversations_by_id.get_mut(&conversation_id) {
             conversation.update_conversation_title(title.clone(), ctx);
             updated = true;
-        } else {
-            log::warn!(
-                "apply_conversation_title called for missing conversation {conversation_id:?}"
-            );
         }
 
         if let Some(metadata) = self.all_conversations_metadata.get_mut(&conversation_id) {
@@ -899,6 +913,9 @@ impl BlocklistAIHistoryModel {
         }
 
         if !updated {
+            log::warn!(
+                "apply_conversation_title called for missing conversation {conversation_id:?}"
+            );
             return;
         }
 

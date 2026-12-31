@@ -4,9 +4,9 @@ use warp_core::ui::theme::color::internal_colors;
 use warpui::elements::{
     Align, AnchorPair, Border, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment,
     DispatchEventResult, DropTarget, Element, Empty, EventHandler, Expanded, Fill as ElementFill,
-    Flex, Hoverable,
-    MainAxisSize, OffsetPositioning, OffsetType, ParentElement, PositionedElementOffsetBounds,
-    PositioningAxis, Radius, SavePosition, Stack, XAxisAnchor, YAxisAnchor,
+    Flex, Hoverable, MainAxisSize, OffsetPositioning, OffsetType, ParentElement,
+    PositionedElementOffsetBounds, PositioningAxis, Radius, SavePosition, Stack, XAxisAnchor,
+    YAxisAnchor,
 };
 use warpui::geometry::vector::vec2f;
 use warpui::presenter::ChildView;
@@ -362,6 +362,7 @@ impl Input {
                 AgentShortcutsViewContext {
                     is_cloud_agent,
                     has_submitted_first_prompt,
+                    is_agent_only: self.agent_view_controller.as_ref(app).is_agent_only(),
                 },
                 app,
             ));

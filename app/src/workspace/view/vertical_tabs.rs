@@ -18,11 +18,11 @@ use warp_core::ui::color::coloru_with_opacity;
 use warp_core::ui::theme::color::internal_colors;
 use warp_core::ui::theme::{AnsiColorIdentifier, Fill as WarpThemeFill, WarpTheme};
 use warpui::elements::{
-    Border, ChildAnchor, Clipped, ClippedScrollStateHandle, ClippedScrollable, ConstrainedBox,
-    Container, CornerRadius, CrossAxisAlignment, DispatchEventResult, DragAxis, DragBarSide,
-    Draggable, DropShadow, DropTarget, Element, Empty, EventHandler, Expanded, Fill as ElementFill,
-    Flex, Highlight, Hoverable, MainAxisAlignment, MainAxisSize, MouseStateHandle,
-    OffsetPositioning, Padding, ParentAnchor, ParentElement, ParentOffsetBounds,
+    Border, ChildAnchor, ChildView, Clipped, ClippedScrollStateHandle, ClippedScrollable,
+    ConstrainedBox, Container, CornerRadius, CrossAxisAlignment, DispatchEventResult, DragAxis,
+    DragBarSide, Draggable, DropShadow, DropTarget, Element, Empty, EventHandler, Expanded,
+    Fill as ElementFill, Flex, Highlight, Hoverable, MainAxisAlignment, MainAxisSize,
+    MouseStateHandle, OffsetPositioning, Padding, ParentAnchor, ParentElement, ParentOffsetBounds,
     PositionedElementAnchor, PositionedElementOffsetBounds, Radius, Resizable,
     ResizableStateHandle, SavePosition, ScrollTarget, ScrollToPositionMode, ScrollbarWidth,
     Shrinkable, Stack, Text, resizable_state_handle,
@@ -1685,9 +1685,17 @@ fn render_vertical_tabs_panel(
     let appearance = Appearance::as_ref(app);
     let theme = appearance.theme();
 
+    let mut scrollable_content = Flex::column()
+        .with_main_axis_size(MainAxisSize::Min)
+        .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+        .with_child(render_groups(state, workspace, app));
+    if Workspace::shows_projects_panel(app) {
+        scrollable_content.add_child(ChildView::new(&workspace.projects_panel_view).finish());
+    }
+
     let scrollable_groups = ClippedScrollable::vertical(
         state.scroll_state.clone(),
-        render_groups(state, workspace, app),
+        scrollable_content.finish(),
         ScrollbarWidth::Custom(4.),
         theme.nonactive_ui_detail().into(),
         theme.active_ui_detail().into(),
@@ -1696,7 +1704,7 @@ fn render_vertical_tabs_panel(
     .with_overlayed_scrollbar()
     .finish();
 
-    let panel_content = Flex::column()
+    let mut panel_content = Flex::column()
         .with_main_axis_size(MainAxisSize::Max)
         .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
         .with_child(render_control_bar(
@@ -1705,8 +1713,11 @@ fn render_vertical_tabs_panel(
             &workspace.vertical_tabs_search_input,
             app,
         ))
-        .with_child(Shrinkable::new(1., scrollable_groups).finish())
-        .finish();
+        .with_child(Shrinkable::new(1., scrollable_groups).finish());
+    if Workspace::shows_projects_panel(app) {
+        panel_content.add_child(ChildView::new(&workspace.projects_selection_bar).finish());
+    }
+    let panel_content = panel_content.finish();
 
     // Catch-all drop target so a pane dragged into any gap not covered by a
     // row, group-header, or member target (between groups, below the last tab)
@@ -1920,6 +1931,34 @@ fn render_groups(
 
         merge_group_name_matches(&tab_group_ids, &matched_groups, own_matches)
     };
+
+    // Panes showing a conversation are listed in the projects panel instead.
+    let visible_tabs: Vec<(usize, Option<Vec<PaneId>>)> = visible_tabs
+        .into_iter()
+        .filter_map(|(tab_index, matching_pane_ids)| {
+            let pane_group = workspace.tabs[tab_index].pane_group.as_ref(app);
+            let visible_pane_ids = pane_group.visible_pane_ids();
+            let listed_pane_ids: Vec<PaneId> = visible_pane_ids
+                .iter()
+                .copied()
+                .filter(|pane_id| {
+                    !workspace.is_pane_listed_as_conversation(pane_group, *pane_id, app)
+                })
+                .collect();
+            if listed_pane_ids.len() == visible_pane_ids.len() {
+                return Some((tab_index, matching_pane_ids));
+            }
+            let mut pane_ids = pane_ids_for_display_granularity(
+                &listed_pane_ids,
+                pane_group.focused_pane_id(app),
+                display_granularity,
+            );
+            if let Some(matching_pane_ids) = matching_pane_ids {
+                pane_ids.retain(|pane_id| matching_pane_ids.contains(pane_id));
+            }
+            (!pane_ids.is_empty()).then_some((tab_index, Some(pane_ids)))
+        })
+        .collect();
 
     if visible_tabs.is_empty() {
         if query.is_empty() {
