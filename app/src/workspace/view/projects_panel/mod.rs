@@ -55,6 +55,7 @@ use crate::ui_components::buttons::icon_button;
 use crate::ui_components::icon_with_status::{IconWithStatusVariant, render_icon_with_status};
 use crate::ui_components::icons::Icon;
 use crate::ui_components::menu_button::{MenuDirection, icon_button_with_context_menu};
+use crate::ui_components::running_glow::{GlowPath, RunningGlow};
 use crate::util::time_format::format_compact_duration_from_now_utc;
 use crate::util::truncation::truncate_from_end;
 use crate::view_components::DismissibleToast;
@@ -74,6 +75,7 @@ const CHECKBOX_SIZE: f32 = 16.;
 
 const ROW_HEIGHT: f32 = 40.;
 const ROW_SPACING: f32 = 8.;
+const ROW_CORNER_RADIUS: f32 = 4.;
 const ROW_HORIZONTAL_PADDING: f32 = 8.;
 const CONVERSATION_INDENT: f32 = 16.;
 const PANEL_PADDING: f32 = 8.;
@@ -981,6 +983,7 @@ impl ProjectsPanelView {
         }
 
         let conversation_count = section.rows.len();
+        let hides_running_agent = self.hides_running_agent(section, app);
         let tooltip_text = display_path(project, dirs::home_dir().as_deref());
         let project = project.to_path_buf();
         let key = section.key.clone();
@@ -1019,7 +1022,7 @@ impl ProjectsPanelView {
                 row.add_child(secondary_text(conversation_count.to_string(), appearance));
             }
 
-            let mut container = row_container(row.finish());
+            let mut container = agent_row_container(row.finish(), hides_running_agent);
             if show_buttons {
                 container = container.with_background(internal_colors::fg_overlay_1(theme));
             }
@@ -1068,6 +1071,7 @@ impl ProjectsPanelView {
             .finish();
         let mouse_states = self.mouse_states(&section.key);
         let is_menu_open = self.menu_open_for == Some(MenuTarget::Recent);
+        let hides_running_agent = self.hides_running_agent(section, app);
         let key = section.key.clone();
         Hoverable::new(mouse_states.header, move |state| {
             let mut row = Flex::row()
@@ -1082,7 +1086,7 @@ impl ProjectsPanelView {
                     appearance,
                 ));
             }
-            let mut container = row_container(row.finish());
+            let mut container = agent_row_container(row.finish(), hides_running_agent);
             if show_menu_button {
                 container = container.with_background(internal_colors::fg_overlay_1(theme));
             }
@@ -1209,12 +1213,14 @@ impl ProjectsPanelView {
             .as_ref()
             .is_some_and(|selection| selection.contains(&id));
         let is_selecting = self.selection.is_some();
+        let icon = conversation_icon(&conversation, app);
+        let is_agent_running = icon.is_running();
         if is_selecting {
             content.add_child(render_checkbox(is_selected, theme));
         }
         let mut content = content
             .with_child(render_icon_with_status(
-                conversation_icon(&conversation, app),
+                icon,
                 AGENT_ICON_SIZE,
                 AGENT_ICON_OVERLAY_OVERHANG,
                 theme,
@@ -1257,10 +1263,11 @@ impl ProjectsPanelView {
             } else if let Some(timestamp) = timestamp {
                 content.add_child(timestamp);
             }
-            let mut container = row_container(
+            let mut container = agent_row_container(
                 Container::new(content.finish())
                     .with_padding_left(indent)
                     .finish(),
+                is_agent_running,
             );
             if is_focused || is_selected {
                 container = container.with_background(internal_colors::fg_overlay_2(theme));
@@ -1289,6 +1296,19 @@ impl ProjectsPanelView {
             })
             .on_right_click(toggle_menu_on_right_click(right_click_target));
         Some(hoverable.finish())
+    }
+
+    /// Whether an agent is working in a conversation that the section, being collapsed, doesn't
+    /// show.
+    fn hides_running_agent(&self, section: &Section, app: &AppContext) -> bool {
+        let model = self.view_model.as_ref(app);
+        !self.is_expanded(&section.key)
+            && section
+                .rows
+                .iter()
+                .filter(|row| row.is_open && !self.is_focused(row, app))
+                .filter_map(|row| model.get_item_by_id(&row.entry.id, app))
+                .any(|conversation| conversation_icon(&conversation, app).is_running())
     }
 
     fn is_focused(&self, row: &ConversationRow, app: &AppContext) -> bool {
@@ -1386,13 +1406,25 @@ fn secondary_text(text: String, appearance: &Appearance) -> Box<dyn Element> {
 }
 
 fn row_container(content: Box<dyn Element>) -> Container {
-    Container::new(
+    agent_row_container(content, false)
+}
+
+/// A row that glows while an agent it stands for is working.
+fn agent_row_container(content: Box<dyn Element>, is_agent_running: bool) -> Container {
+    let content = Container::new(
         ConstrainedBox::new(content)
             .with_height(ROW_HEIGHT)
             .finish(),
     )
     .with_horizontal_padding(ROW_HORIZONTAL_PADDING)
-    .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
+    .finish();
+    let content = if is_agent_running {
+        RunningGlow::new(content, GlowPath::BottomEdge, ROW_CORNER_RADIUS).finish()
+    } else {
+        content
+    };
+    Container::new(content)
+        .with_corner_radius(CornerRadius::with_all(Radius::Pixels(ROW_CORNER_RADIUS)))
 }
 
 fn stale_cutoff() -> DateTime<Utc> {
